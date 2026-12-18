@@ -1,11 +1,15 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Navbar from '@/components/Navbar';
 import PropertyCard from '@/components/PropertyCard';
 import PropertyDetailModal from '@/components/PropertyDetailModal';
 import BookingModal from '@/components/BookingModal';
-import { ABMATO_LOCATIONS, ABMATO_PROPERTIES } from '@/data/properties';
+import {
+  ABMATO_LOCATIONS,
+  ABMATO_PROPERTIES,
+  ABMATO_SERVICE_MENU,
+} from '@/data/properties';
 import { formatMoneyFromNGN } from '@/lib/pricing';
 import {
   BlockedDateRange,
@@ -13,6 +17,8 @@ import {
   CurrencyCode,
   HospitalityServiceRequest,
   LocationName,
+  MenuChartItem,
+  MenuPaymentMode,
   PropertyCategory,
   PropertyUnit,
   ServiceDepartment,
@@ -26,71 +32,23 @@ const CATEGORIES: Array<'All' | PropertyCategory> = [
   'Beachfront Residence',
 ];
 
-const HOSPITALITY_MENU: Record<
-  ServiceDepartment,
-  Array<{ id: string; label: string; priceNGN: number; note: string }>
-> = {
-  'Room Service': [
-    {
-      id: 'rs-concierge',
-      label: 'Express Turn-Down & Linen Refresh',
-      priceNGN: 0,
-      note: 'Complimentary in-stay housekeeping & towel refresh',
-    },
-    {
-      id: 'rs-airport',
-      label: 'Private Airport / City Chauffeur Pickup',
-      priceNGN: 35000,
-      note: 'Dedicated Abmato dispatch vehicle',
-    },
-    {
-      id: 'rs-laundry',
-      label: 'Same-Day Executive Laundry & Pressing',
-      priceNGN: 15000,
-      note: 'Picked up & returned to your room/apartment',
-    },
-  ],
-  Bar: [
-    {
-      id: 'bar-chapman',
-      label: 'Signature Abmato Classic Chapman Pitcher',
-      priceNGN: 7500,
-      note: 'Chilled citrus bitters, cucumber & grenadine',
-    },
-    {
-      id: 'bar-mocktail',
-      label: 'Hibiscus (Zobo) Ginger Citrus Cooler',
-      priceNGN: 5500,
-      note: 'House-brewed spiced hibiscus & fresh lime',
-    },
-    {
-      id: 'bar-espresso',
-      label: 'Double Espresso & Artisanal Pastries',
-      priceNGN: 8000,
-      note: 'Freshly pulled espresso bar selection',
-    },
-  ],
-  Kitchen: [
-    {
-      id: 'kit-jollof',
-      label: 'Abmato Smoky Jollof & Grilled Chicken Platter',
-      priceNGN: 12500,
-      note: 'Served hot with plantain, coleslaw & pepper sauce',
-    },
-    {
-      id: 'kit-suya',
-      label: 'Charcoal Beef Suya & Yam Fries Feast',
-      priceNGN: 11000,
-      note: 'Yaji-spiced prime beef skewers with onions & tomatoes',
-    },
-    {
-      id: 'kit-breakfast',
-      label: 'Abmato Full Continental & Nigerian Breakfast',
-      priceNGN: 9500,
-      note: 'Eggs, toast/yam, sausages, fruit & fresh juice',
-    },
-  ],
-};
+const MENU_DEPARTMENTS: Array<'All' | ServiceDepartment> = [
+  'All',
+  'Kitchen',
+  'Bar',
+  'Room Service',
+];
+
+const PENDING_CHECKOUT_STORAGE_KEY = 'abmato_pending_checkout';
+const CONFIRMED_BOOKINGS_STORAGE_KEY = 'abmato_confirmed_bookings';
+
+interface PendingCheckoutMeta {
+  unitId?: string;
+  checkIn?: string;
+  checkOut?: string;
+  guests?: number;
+  currency?: CurrencyCode;
+}
 
 function offsetDateIso(daysFromNow: number): string {
   const d = new Date();
@@ -138,6 +96,38 @@ function isUnitAvailable(
   });
 }
 
+function normalizeRoomToken(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function readSessionConfirmedBookings(): BookingRecord[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.sessionStorage.getItem(CONFIRMED_BOOKINGS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as BookingRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function mergeBookingsByReference(
+  primary: BookingRecord[],
+  secondary: BookingRecord[]
+): BookingRecord[] {
+  const map = new Map<string, BookingRecord>();
+  for (const b of secondary) {
+    map.set(b.bookingReference.toUpperCase(), b);
+  }
+  for (const b of primary) {
+    map.set(b.bookingReference.toUpperCase(), b);
+  }
+  return Array.from(map.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
+}
+
 export default function HomePage() {
   const [currency, setCurrency] = useState<CurrencyCode>('NGN');
   const [catalog, setCatalog] = useState<PropertyUnit[]>(ABMATO_PROPERTIES);
@@ -153,18 +143,34 @@ export default function HomePage() {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [copyrightYear, setCopyrightYear] = useState<number>(2026);
 
-  // Room Service / Bar / Kitchen Guest Request State
+  // Menu Chart & Kitchen/Frontdesk Guest Request State
+  const [menuItems, setMenuItems] = useState<MenuChartItem[]>(() =>
+    ABMATO_SERVICE_MENU.map((item) => ({
+      ...item,
+      isAvailable: true,
+      updatedAt: '2026-12-12T08:00:00.000Z',
+    }))
+  );
+  const [menuDeptFilter, setMenuDeptFilter] = useState<'All' | ServiceDepartment>(
+    'All'
+  );
+  const [selectedMenuIds, setSelectedMenuIds] = useState<string[]>([]);
   const [serviceLocation, setServiceLocation] = useState<LocationName>('Abuja');
   const [serviceDepartment, setServiceDepartment] =
     useState<ServiceDepartment>('Kitchen');
-  const [selectedMenuId, setSelectedMenuId] = useState<string>('kit-jollof');
-  const [serviceRoomOrApt, setServiceRoomOrApt] = useState<string>('');
+  const [referenceRoomNumber, setReferenceRoomNumber] = useState<string>('');
   const [serviceGuestName, setServiceGuestName] = useState<string>('');
+  const [bookingReference, setBookingReference] = useState<string>('');
+  const [paymentMode, setPaymentMode] =
+    useState<MenuPaymentMode>('BILL_TO_ROOM');
+  const [paymentReference, setPaymentReference] = useState<string>('');
   const [serviceNotes, setServiceNotes] = useState<string>('');
   const [serviceSubmitting, setServiceSubmitting] = useState<boolean>(false);
   const [submittedServiceTicket, setSubmittedServiceTicket] =
     useState<HospitalityServiceRequest | null>(null);
   const [serviceError, setServiceError] = useState<string | null>(null);
+  const lastAutoFilledRefKey = useRef<string>('');
+  const callbackReopenHandledRef = useRef<boolean>(false);
 
   const [detailUnit, setDetailUnit] = useState<PropertyUnit | null>(null);
   const [bookingUnit, setBookingUnit] = useState<PropertyUnit | null>(null);
@@ -174,9 +180,12 @@ export default function HomePage() {
   useEffect(() => {
     let active = true;
 
-    async function syncLiveCatalog() {
+    async function syncLiveCatalogAndMenu() {
       try {
-        const propRes = await fetch('/api/properties', { cache: 'no-store' });
+        const [propRes, menuRes] = await Promise.all([
+          fetch('/api/properties', { cache: 'no-store' }),
+          fetch('/api/menu-chart', { cache: 'no-store' }),
+        ]);
         if (!active) return;
 
         const now = new Date();
@@ -190,28 +199,41 @@ export default function HomePage() {
             setCatalog(propData.units as PropertyUnit[]);
           }
         }
+
+        if (menuRes.ok) {
+          const menuData = await menuRes.json();
+          if (Array.isArray(menuData.items) && menuData.items.length > 0) {
+            setMenuItems(menuData.items as MenuChartItem[]);
+          }
+        }
       } catch {
-        // Fallback to static catalog
+        // Fallback to static catalog and menu
       }
     }
 
-    void syncLiveCatalog();
+    void syncLiveCatalogAndMenu();
     return () => {
       active = false;
     };
   }, []);
 
   const refreshBookings = useCallback(async () => {
+    const sessionBookings = readSessionConfirmedBookings();
     try {
       const res = await fetch('/api/bookings', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
-        if (Array.isArray(data.bookings)) {
-          setBookings(data.bookings);
-        }
+        const serverBookings = Array.isArray(data.bookings)
+          ? (data.bookings as BookingRecord[])
+          : [];
+        setBookings(mergeBookingsByReference(serverBookings, sessionBookings));
+        return;
       }
     } catch {
       // Ignore network error on background refresh
+    }
+    if (sessionBookings.length > 0) {
+      setBookings((prev) => mergeBookingsByReference(prev, sessionBookings));
     }
   }, []);
 
@@ -227,16 +249,151 @@ export default function HomePage() {
     };
   }, [refreshBookings]);
 
-  const locationRoomsForSelectedLocation = useMemo(() => {
-    return catalog.filter((u) => u.location === serviceLocation);
-  }, [catalog, serviceLocation]);
-
-  const handleServiceDepartmentChange = (dept: ServiceDepartment) => {
-    setServiceDepartment(dept);
-    const firstItem = HOSPITALITY_MENU[dept][0];
-    if (firstItem) {
-      setSelectedMenuId(firstItem.id);
+  // Reopen BookingModal on Flutterwave return so callback verification executes
+  useEffect(() => {
+    if (typeof window === 'undefined' || callbackReopenHandledRef.current) {
+      return;
     }
+
+    const params = new URLSearchParams(window.location.search);
+    const paymentFlag = params.get('payment');
+    const txRefParam = params.get('tx_ref')?.trim() ?? '';
+    const txIdParam = params.get('transaction_id')?.trim() ?? '';
+
+    if (paymentFlag !== 'flutterwave' && !txRefParam && !txIdParam) {
+      return;
+    }
+
+    const rawPending = window.sessionStorage.getItem(
+      PENDING_CHECKOUT_STORAGE_KEY
+    );
+    if (!rawPending) return;
+
+    let pending: PendingCheckoutMeta | null = null;
+    try {
+      pending = JSON.parse(rawPending) as PendingCheckoutMeta;
+    } catch {
+      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      return;
+    }
+
+    if (!pending?.unitId) return;
+    const matchedUnit = catalog.find((u) => u.id === pending.unitId);
+    if (!matchedUnit) return;
+
+    callbackReopenHandledRef.current = true;
+    if (pending.checkIn) setCheckIn(pending.checkIn);
+    if (pending.checkOut) setCheckOut(pending.checkOut);
+    if (typeof pending.guests === 'number' && pending.guests > 0) {
+      setGuests(pending.guests);
+    }
+    if (pending.currency) setCurrency(pending.currency);
+    setBookingUnit(matchedUnit);
+  }, [catalog]);
+
+  // Auto-match checked-in/active guest details when reference room number changes
+  const matchedGuestBooking = useMemo<BookingRecord | null>(() => {
+    const rawQuery = referenceRoomNumber.trim();
+    const rawRef = bookingReference.trim().toUpperCase();
+    if (!rawQuery && !rawRef) return null;
+
+    const normQuery = normalizeRoomToken(rawQuery);
+    const activeBookings = bookings.filter(
+      (b) => b.status !== 'CANCELLED' && b.status !== 'COMPLETED'
+    );
+    const pool = activeBookings.length > 0 ? activeBookings : bookings;
+
+    const scoreBooking = (b: BookingRecord): number => {
+      let score = 0;
+      if (rawRef && b.bookingReference.toUpperCase() === rawRef) {
+        score += 100;
+      }
+      if (b.unit.location === serviceLocation) {
+        score += 10;
+      }
+      if (String(b.status) === 'CHECKED_IN') {
+        score += 25;
+      } else if (b.status === 'CONFIRMED') {
+        score += 15;
+      }
+
+      if (!normQuery) return score;
+
+      const unitCodeNorm = normalizeRoomToken(b.unit.unitCode);
+      const unitNameNorm = normalizeRoomToken(b.unit.name);
+      const unitIdNorm = normalizeRoomToken(b.unit.id);
+      const refNorm = normalizeRoomToken(b.bookingReference);
+      const trailingRoomMatch = b.unit.name.match(/(\d+)\s*$/);
+      const trailingNum = trailingRoomMatch ? trailingRoomMatch[1] : '';
+
+      if (refNorm === normQuery) score += 90;
+      if (unitCodeNorm === normQuery || unitCodeNorm.endsWith(normQuery)) {
+        score += 70;
+      }
+      if (trailingNum && normQuery === trailingNum) {
+        score += 65;
+      }
+      if (
+        unitNameNorm.includes(normQuery) ||
+        unitIdNorm.includes(normQuery) ||
+        unitCodeNorm.includes(normQuery)
+      ) {
+        score += 45;
+      }
+      return score;
+    };
+
+    let best: BookingRecord | null = null;
+    let bestScore = 0;
+    for (const b of pool) {
+      const s = scoreBooking(b);
+      if (s > bestScore) {
+        bestScore = s;
+        best = b;
+      }
+    }
+
+    return bestScore >= 45 ? best : null;
+  }, [bookings, referenceRoomNumber, bookingReference, serviceLocation]);
+
+  useEffect(() => {
+    if (!matchedGuestBooking) return;
+    const key = `${serviceLocation}:${referenceRoomNumber.trim().toLowerCase()}:${matchedGuestBooking.bookingReference}`;
+    if (lastAutoFilledRefKey.current === key) return;
+    lastAutoFilledRefKey.current = key;
+
+    setServiceGuestName(matchedGuestBooking.guest.fullName);
+    setBookingReference(matchedGuestBooking.bookingReference);
+  }, [matchedGuestBooking, referenceRoomNumber, serviceLocation]);
+
+  const availableMenuItems = useMemo(() => {
+    return menuItems.filter((item) => {
+      if (!item.isAvailable) return false;
+      if (menuDeptFilter !== 'All' && item.department !== menuDeptFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [menuItems, menuDeptFilter]);
+
+  const chosenMenuObjects = useMemo(() => {
+    return menuItems.filter((m) => selectedMenuIds.includes(m.id));
+  }, [menuItems, selectedMenuIds]);
+
+  const menuOrderTotalNGN = useMemo(() => {
+    return chosenMenuObjects.reduce(
+      (sum, item) => sum + (Number(item.priceNGN) || 0),
+      0
+    );
+  }, [chosenMenuObjects]);
+
+  const toggleMenuSelection = (item: MenuChartItem) => {
+    setSelectedMenuIds((prev) => {
+      const exists = prev.includes(item.id);
+      const next = exists ? prev.filter((id) => id !== item.id) : [...prev, item.id];
+      return next;
+    });
+    setServiceDepartment(item.department);
   };
 
   const handleSubmitServiceRequest = async (e: React.FormEvent) => {
@@ -244,18 +401,26 @@ export default function HomePage() {
     setServiceError(null);
     setSubmittedServiceTicket(null);
 
-    const chosenMenuItem = HOSPITALITY_MENU[serviceDepartment].find(
-      (m) => m.id === selectedMenuId
-    );
-    const roomLabel =
-      serviceRoomOrApt.trim() ||
-      locationRoomsForSelectedLocation[0]?.name ||
-      `Abmato ${serviceLocation} — Room 101`;
+    const cleanRoomRef = referenceRoomNumber.trim();
+    if (!cleanRoomRef) {
+      setServiceError(
+        'Please indicate your reference room or apartment number where the request is coming from.'
+      );
+      return;
+    }
 
     if (!serviceGuestName.trim()) {
       setServiceError('Please enter your name for the order.');
       return;
     }
+
+    const summary =
+      chosenMenuObjects.length > 0
+        ? chosenMenuObjects.map((i) => i.name).join(', ')
+        : serviceNotes.trim() || `${serviceDepartment} Request`;
+
+    const primaryDept: ServiceDepartment =
+      chosenMenuObjects[0]?.department ?? serviceDepartment;
 
     setServiceSubmitting(true);
     try {
@@ -264,27 +429,38 @@ export default function HomePage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           location: serviceLocation,
-          roomOrApartment: roomLabel,
+          roomOrApartment: matchedGuestBooking
+            ? `${matchedGuestBooking.unit.name} (${cleanRoomRef})`
+            : cleanRoomRef,
+          bookingReference:
+            bookingReference.trim() ||
+            matchedGuestBooking?.bookingReference ||
+            undefined,
           guestName: serviceGuestName.trim(),
-          department: serviceDepartment,
-          itemsSummary: chosenMenuItem
-            ? `1x ${chosenMenuItem.label}`
-            : serviceDepartment,
-          estimatedTotalNGN: chosenMenuItem?.priceNGN ?? 0,
+          department: primaryDept,
+          itemsSummary: summary,
+          estimatedTotalNGN: menuOrderTotalNGN,
+          paymentMode,
+          paymentReference:
+            paymentMode === 'PAID_UPFRONT'
+              ? paymentReference.trim() || `PAID-${Date.now()}`
+              : undefined,
           notes: serviceNotes.trim() || undefined,
         }),
       });
       const data = await res.json();
       if (!res.ok || !data.request) {
-        setServiceError(data.error || 'Could not submit service request.');
+        setServiceError(data.error || 'Could not submit menu request.');
         setServiceSubmitting(false);
         return;
       }
+
       setSubmittedServiceTicket(data.request as HospitalityServiceRequest);
+      setSelectedMenuIds([]);
       setServiceNotes('');
       setServiceSubmitting(false);
     } catch {
-      setServiceError('Network error submitting request.');
+      setServiceError('Network error submitting menu request.');
       setServiceSubmitting(false);
     }
   };
@@ -332,9 +508,9 @@ export default function HomePage() {
     return ABMATO_LOCATIONS.find((l) => l.id === selectedLocation) ?? null;
   }, [selectedLocation]);
 
-  const handleBookingCreated = (record: BookingRecord) => {
-    setBookings((prev) => [record, ...prev]);
-  };
+  const handleBookingCreated = useCallback((record: BookingRecord) => {
+    setBookings((prev) => mergeBookingsByReference([record], prev));
+  }, []);
 
   return (
     <div
@@ -345,7 +521,10 @@ export default function HomePage() {
         currency={currency}
         onCurrencyChange={setCurrency}
         bookingCount={bookings.length}
-        onOpenBookingsModal={() => setBookingsModalOpen(true)}
+        onOpenBookingsModal={() => {
+          void refreshBookings();
+          setBookingsModalOpen(true);
+        }}
       />
 
       {/* Hero Section */}
@@ -364,9 +543,9 @@ export default function HomePage() {
             </h1>
             <p className="text-stone-200 text-base sm:text-lg max-w-2xl leading-relaxed">
               Hospitality across <strong>Abuja</strong>, <strong>Lagos</strong>,
-              and <strong>Ogbomosho</strong> with 15 rooms &amp; apartments,
-              live Room Service, Bar &amp; Kitchen ordering, and instant online
-              payment in NGN, USD, EUR, or GBP.
+              and <strong>Ogbomosho</strong> with rooms &amp; apartments,
+              live Menu Chart ordering with Kitchen &amp; Frontdesk alerts, and
+              instant online payment in NGN, USD, EUR, or GBP.
             </p>
             <div className="flex flex-wrap items-center gap-4 pt-2">
               <a
@@ -376,10 +555,10 @@ export default function HomePage() {
                 Explore Rooms
               </a>
               <a
-                href="#hospitality-desk"
+                href="#menu-chart"
                 className="border border-white/40 hover:border-[#dfa974] hover:text-[#dfa974] text-white text-xs font-semibold uppercase tracking-widest px-6 py-3.5 rounded transition"
               >
-                Room Service, Bar &amp; Kitchen
+                Menu Chart
               </a>
             </div>
           </div>
@@ -593,138 +772,225 @@ export default function HomePage() {
         )}
       </section>
 
-      {/* Room Service, Bar & Kitchen Ordering Desk */}
+      {/* Menu Chart Section (Between Rooms and Services) */}
       <section
-        id="hospitality-desk"
+        id="menu-chart"
         className="bg-white border-y border-stone-200 py-14"
       >
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          <div className="lg:col-span-5 space-y-4">
-            <p className="text-xs uppercase tracking-[0.2em] text-[#dfa974] font-bold">
-              In-Stay Hospitality
-            </p>
-            <h2 className="font-serif text-3xl font-bold text-stone-900">
-              Room Service, Bar &amp; Kitchen
-            </h2>
-            <p className="text-sm text-stone-600 leading-relaxed">
-              Order fresh meals from our <strong>Kitchen</strong>, chilled
-              drinks &amp; Chapman from our <strong>Bar</strong>, or request{' '}
-              <strong>Room Service</strong> directly to your room or apartment
-              across Abuja, Lagos, and Ogbomosho.
-            </p>
-            <div className="bg-[#f9f8f6] border border-stone-200 rounded-xl p-4 text-xs text-stone-700 space-y-1.5">
-              <p className="font-bold text-stone-900 uppercase tracking-wider">
-                Live Dispatch to Staff Portal
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+            <div>
+              <p className="text-xs uppercase tracking-[0.2em] text-[#dfa974] font-bold">
+                Abmato Menu Chart &bull; Kitchen, Bar &amp; Room Service
               </p>
-              <p>
-                Every guest order creates a live ticket in{' '}
-                <strong>/admin</strong> so Kitchen, Bar, and Room Service teams
-                can mark orders <em>Preparing</em> and <em>Delivered</em>.
+              <h2 className="font-serif text-3xl sm:text-4xl font-bold text-stone-900 mt-1">
+                Available Menu Chart
+              </h2>
+              <p className="text-sm text-stone-600 mt-1">
+                Select menu items below, enter your reference room number where
+                the request is coming from, and send directly to Kitchen &amp;
+                Frontdesk notification.
               </p>
             </div>
-          </div>
 
-          <form
-            onSubmit={handleSubmitServiceRequest}
-            className="lg:col-span-7 bg-[#f9f8f6] border border-stone-200 rounded-xl p-6 space-y-4"
-          >
             <div className="flex flex-wrap gap-2">
-              {(['Room Service', 'Bar', 'Kitchen'] as ServiceDepartment[]).map(
-                (dept) => (
+              {MENU_DEPARTMENTS.map((dept) => {
+                const active = menuDeptFilter === dept;
+                return (
                   <button
                     key={dept}
                     type="button"
-                    onClick={() => handleServiceDepartmentChange(dept)}
-                    className={`px-4 py-1.5 rounded-full text-xs font-semibold transition ${
-                      serviceDepartment === dept
+                    onClick={() => setMenuDeptFilter(dept)}
+                    className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
+                      active
                         ? 'bg-[#19191a] text-white'
-                        : 'bg-white text-stone-700 border border-stone-300 hover:border-[#dfa974]'
+                        : 'bg-[#f9f8f6] text-stone-700 border border-stone-200 hover:border-[#dfa974]'
                     }`}
                   >
                     {dept}
                   </button>
-                )
-              )}
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            {/* Available Menu Items List */}
+            <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {availableMenuItems.map((item) => {
+                const checked = selectedMenuIds.includes(item.id);
+                return (
+                  <label
+                    key={item.id}
+                    className={`flex items-start justify-between gap-3 border rounded-xl p-4 cursor-pointer transition ${
+                      checked
+                        ? 'border-[#dfa974] bg-amber-50/70 shadow-xs'
+                        : 'border-stone-200 bg-[#f9f8f6] hover:border-[#dfa974]'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleMenuSelection(item)}
+                        className="mt-1 accent-[#dfa974] cursor-pointer"
+                      />
+                      <div>
+                        <span className="inline-block text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-stone-200 text-stone-700 mb-1">
+                          {item.department}
+                        </span>
+                        <p className="font-semibold text-stone-900 text-sm">
+                          {item.name}
+                        </p>
+                        {item.description && (
+                          <p className="text-xs text-stone-500 mt-0.5">
+                            {item.description}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <span className="text-sm font-bold text-[#dfa974] shrink-0">
+                      {item.priceNGN === 0
+                        ? 'Complimentary'
+                        : formatMoneyFromNGN(item.priceNGN, currency)}
+                    </span>
+                  </label>
+                );
+              })}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {/* Guest Reference Room & Kitchen / Frontdesk Dispatch Form */}
+            <form
+              onSubmit={handleSubmitServiceRequest}
+              className="lg:col-span-5 bg-[#f9f8f6] border border-stone-200 rounded-xl p-6 space-y-4 shadow-xs"
+            >
               <div>
-                <label className="block text-xs font-semibold text-stone-600 mb-1">
-                  Location
-                </label>
-                <select
-                  value={serviceLocation}
-                  onChange={(e) => {
-                    const loc = e.target.value as LocationName;
-                    setServiceLocation(loc);
-                    setServiceRoomOrApt('');
-                  }}
-                  className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
-                >
-                  {ABMATO_LOCATIONS.map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {l.name}
+                <p className="text-[11px] uppercase tracking-widest text-[#dfa974] font-bold">
+                  Kitchen &amp; Frontdesk Dispatch
+                </p>
+                <h3 className="font-serif text-xl font-bold text-stone-900">
+                  Send Menu Request
+                </h3>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Branch Location
+                  </label>
+                  <select
+                    value={serviceLocation}
+                    onChange={(e) =>
+                      setServiceLocation(e.target.value as LocationName)
+                    }
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                  >
+                    {ABMATO_LOCATIONS.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Reference Room Number *
+                  </label>
+                  <input
+                    type="text"
+                    value={referenceRoomNumber}
+                    onChange={(e) => setReferenceRoomNumber(e.target.value)}
+                    placeholder="e.g. 101, Room 101, ABM-ABJ-101"
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                    required
+                  />
+                  {matchedGuestBooking && (
+                    <p className="text-[11px] font-semibold text-emerald-700 mt-1">
+                      Auto-loaded: {matchedGuestBooking.guest.fullName} (
+                      {matchedGuestBooking.bookingReference})
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Guest Name *
+                  </label>
+                  <input
+                    type="text"
+                    value={serviceGuestName}
+                    onChange={(e) => setServiceGuestName(e.target.value)}
+                    placeholder="Auto-fills on room match"
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Booking Ref (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={bookingReference}
+                    onChange={(e) => setBookingReference(e.target.value)}
+                    placeholder="e.g. ABM-2026-..."
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Billing / Payment Status
+                  </label>
+                  <select
+                    value={paymentMode}
+                    onChange={(e) =>
+                      setPaymentMode(e.target.value as MenuPaymentMode)
+                    }
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                  >
+                    <option value="BILL_TO_ROOM">
+                      Add to Guest Bill (Pay Later)
                     </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-stone-600 mb-1">
-                  Room or Apartment
-                </label>
-                <select
-                  value={serviceRoomOrApt}
-                  onChange={(e) => setServiceRoomOrApt(e.target.value)}
-                  className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
-                >
-                  <option value="">
-                    {locationRoomsForSelectedLocation[0]?.name ??
-                      `Abmato ${serviceLocation} — Room 101`}
-                  </option>
-                  {locationRoomsForSelectedLocation.map((r) => (
-                    <option key={r.id} value={r.name}>
-                      {r.name}
+                    <option value="PAID_UPFRONT">
+                      Paid During Request (Skip Guest Bill)
                     </option>
-                  ))}
-                </select>
+                  </select>
+                </div>
+
+                {paymentMode === 'PAID_UPFRONT' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">
+                      Payment Reference
+                    </label>
+                    <input
+                      type="text"
+                      value={paymentReference}
+                      onChange={(e) => setPaymentReference(e.target.value)}
+                      placeholder="Receipt / Flutterwave ref"
+                      className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                    />
+                  </div>
+                )}
               </div>
-            </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-stone-600 mb-1">
-                Select {serviceDepartment} Item
-              </label>
-              <select
-                value={selectedMenuId}
-                onChange={(e) => setSelectedMenuId(e.target.value)}
-                className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
-              >
-                {HOSPITALITY_MENU[serviceDepartment].map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.label} —{' '}
-                    {item.priceNGN === 0
-                      ? 'Complimentary'
-                      : formatMoneyFromNGN(item.priceNGN, currency)}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-semibold text-stone-600 mb-1">
-                  Guest Name
+                  Selected Items
                 </label>
-                <input
-                  type="text"
-                  value={serviceGuestName}
-                  onChange={(e) => setServiceGuestName(e.target.value)}
-                  placeholder="Your full name"
-                  className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
-                  required
-                />
+                <p className="text-xs bg-white border border-stone-200 rounded p-2.5 text-stone-800 min-h-[2.5rem]">
+                  {chosenMenuObjects.length > 0
+                    ? chosenMenuObjects.map((m) => m.name).join(', ')
+                    : 'Choose one or more menu items from the list or add custom notes below.'}
+                </p>
               </div>
+
               <div>
                 <label className="block text-xs font-semibold text-stone-600 mb-1">
                   Special Notes (Optional)
@@ -733,36 +999,61 @@ export default function HomePage() {
                   type="text"
                   value={serviceNotes}
                   onChange={(e) => setServiceNotes(e.target.value)}
-                  placeholder="Spice level, delivery time..."
+                  placeholder="Spice level, allergies, delivery note..."
                   className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
                 />
               </div>
-            </div>
 
-            <button
-              type="submit"
-              disabled={serviceSubmitting}
-              className="bg-[#dfa974] hover:bg-[#c9925c] disabled:opacity-60 text-white text-xs font-semibold uppercase tracking-wider px-6 py-3 rounded transition"
-            >
-              {serviceSubmitting
-                ? 'Submitting Order...'
-                : `Send ${serviceDepartment} Request`}
-            </button>
+              <div className="border-t border-stone-200 pt-3 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] text-stone-500">
+                    {paymentMode === 'PAID_UPFRONT'
+                      ? 'Paid During Request'
+                      : 'Added to Guest Bill'}
+                  </p>
+                  <p className="text-base font-bold text-[#dfa974]">
+                    {menuOrderTotalNGN === 0
+                      ? 'Complimentary'
+                      : formatMoneyFromNGN(menuOrderTotalNGN, currency)}
+                  </p>
+                </div>
 
-            {serviceError && (
-              <p className="text-xs font-medium text-red-600">{serviceError}</p>
-            )}
-
-            {submittedServiceTicket && (
-              <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-900">
-                <strong>Ticket {submittedServiceTicket.requestId}</strong>{' '}
-                received for <strong>{submittedServiceTicket.department}</strong>{' '}
-                at <strong>{submittedServiceTicket.location}</strong> (
-                {submittedServiceTicket.roomOrApartment}) —{' '}
-                {submittedServiceTicket.itemsSummary}.
+                <button
+                  type="submit"
+                  disabled={serviceSubmitting}
+                  className="bg-[#dfa974] hover:bg-[#c9925c] disabled:opacity-60 text-white text-xs font-semibold uppercase tracking-wider px-5 py-3 rounded transition cursor-pointer"
+                >
+                  {serviceSubmitting
+                    ? 'Sending...'
+                    : 'Send to Kitchen & Frontdesk'}
+                </button>
               </div>
-            )}
-          </form>
+
+              {serviceError && (
+                <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded p-2.5">
+                  {serviceError}
+                </p>
+              )}
+
+              {submittedServiceTicket && (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-950 space-y-1">
+                  <p className="font-bold">
+                    Sent to Kitchen &amp; Frontdesk &bull;{' '}
+                    {submittedServiceTicket.requestId}
+                  </p>
+                  <p>
+                    <strong>From:</strong>{' '}
+                    {submittedServiceTicket.roomOrApartment} (
+                    {submittedServiceTicket.location}) &bull;{' '}
+                    <strong>Guest:</strong> {submittedServiceTicket.guestName}
+                  </p>
+                  <p>
+                    <strong>Items:</strong> {submittedServiceTicket.itemsSummary}
+                  </p>
+                </div>
+              )}
+            </form>
+          </div>
         </div>
       </section>
 
@@ -784,11 +1075,11 @@ export default function HomePage() {
           {[
             {
               title: 'Three Nigerian Locations',
-              desc: 'Abuja, Lagos, and Ogbomosho properties with 15 rooms & apartments and clear nightly rates.',
+              desc: 'Abuja, Lagos, and Ogbomosho properties with rooms & apartments and clear nightly rates.',
             },
             {
               title: 'Kitchen, Bar & Room Service',
-              desc: 'Order meals, drinks, and room service with live status tracking from received to delivered.',
+              desc: 'Order meals, drinks, and room service with automatic Kitchen & Frontdesk alerts and live status tracking.',
             },
             {
               title: 'Instant Booking & Receipts',
@@ -836,7 +1127,7 @@ export default function HomePage() {
                 info@abmatosabuja.com
               </li>
               <li>
-                <strong>Lagos:</strong>  09011883185 &bull; 
+                <strong>Lagos:</strong> 09011883185 &bull;
                 info@abmatoslagos.com
               </li>
               <li>
@@ -855,8 +1146,7 @@ export default function HomePage() {
             </h4>
             <p className="text-sm text-stone-400 leading-relaxed">
               View nightly rates and totals in NGN (₦), USD ($), EUR (€), or
-              GBP (£), and complete reservations via Paystack, Flutterwave, or
-              Stripe.
+              GBP (£), and complete reservations via Flutterwave.
             </p>
           </div>
         </div>

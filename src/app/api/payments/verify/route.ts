@@ -1,88 +1,241 @@
+import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { PaymentGateway } from '@/types/booking';
+import { recordPaymentLog } from '@/app/api/payments/log/route';
 
-const VALID_GATEWAYS: PaymentGateway[] = ['Paystack', 'Flutterwave', 'Stripe'];
+const VALID_GATEWAYS: ReadonlySet<PaymentGateway> = new Set(['Flutterwave']);
+const REFERENCE_REGEX = /^[A-Za-z0-9._-]{4,160}$/;
+const FLUTTERWAVE_TIMEOUT_MS = 15_000;
 
 interface VerifyPaymentBody {
   gateway?: PaymentGateway;
   paymentReference?: string;
+  bookingReference?: string;
   amountNGN?: number;
+  transactionId?: string | number;
+  guestName?: string;
+  guestEmail?: string;
+  location?: string;
+  source?: 'INITIAL_BOOKING' | 'WALK_IN' | 'VERIFY_CALLBACK';
+}
+
+function jsonNoStore(body: Record<string, unknown>, status: number) {
+  return NextResponse.json(body, {
+    status,
+    headers: { 'Cache-Control': 'no-store' },
+  });
+}
+
+function getFlutterwaveSecretKey(): string | null {
+  const raw = process.env.FLUTTERWAVE_SECRET_KEY?.trim();
+  if (!raw) return null;
+
+  const unquoted = raw.replace(/^["']|["']$/g, '').trim();
+  if (!unquoted || /^FLWPUBK/i.test(unquoted)) {
+    return null;
+  }
+  return unquoted;
 }
 
 export async function POST(request: NextRequest) {
+  let body: VerifyPaymentBody;
   try {
-    const body = (await request.json()) as VerifyPaymentBody;
+    body = (await request.json()) as VerifyPaymentBody;
+  } catch {
+    return jsonNoStore(
+      { verified: false, error: 'Invalid payment verification payload.' },
+      400
+    );
+  }
 
-    const gateway = body.gateway;
-    const paymentReference = body.paymentReference?.trim() ?? '';
-    const amountNGN = Number(body.amountNGN ?? 0);
+  const gateway: PaymentGateway = body.gateway ?? 'Flutterwave';
+  if (!VALID_GATEWAYS.has(gateway)) {
+    return jsonNoStore(
+      { verified: false, error: 'Only Flutterwave payments can be verified.' },
+      400
+    );
+  }
 
-    if (!gateway || !VALID_GATEWAYS.includes(gateway)) {
-      return NextResponse.json(
-        { error: 'Valid payment gateway is required for verification.' },
-        { status: 400 }
-      );
-    }
+  const secretKey = getFlutterwaveSecretKey();
+  if (!secretKey) {
+    return jsonNoStore(
+      { verified: false, error: 'Payment gateway is not configured.' },
+      503
+    );
+  }
 
-    if (!paymentReference) {
-      return NextResponse.json(
-        { error: 'Payment reference is required for verification.' },
-        { status: 400 }
-      );
-    }
+  const paymentReference = body.paymentReference?.trim() ?? '';
+  if (!paymentReference || !REFERENCE_REGEX.test(paymentReference)) {
+    return jsonNoStore(
+      { verified: false, error: 'A valid payment reference is required.' },
+      400
+    );
+  }
 
-    // Live Paystack verification when PAYSTACK_SECRET_KEY is present
-    if (gateway === 'Paystack' && process.env.PAYSTACK_SECRET_KEY) {
-      const verifyUrl = `https://api.paystack.co/transaction/verify/${encodeURIComponent(
-        paymentReference
-      )}`;
-      const res = await fetch(verifyUrl, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-        },
+  const expectedAmountNGN =
+    body.amountNGN !== undefined ? Number(body.amountNGN) : undefined;
+  if (
+    expectedAmountNGN !== undefined &&
+    (!Number.isFinite(expectedAmountNGN) || expectedAmountNGN <= 0)
+  ) {
+    return jsonNoStore(
+      { verified: false, error: 'Expected amount must be positive.' },
+      400
+    );
+  }
+
+  const transactionId =
+    body.transactionId !== undefined && body.transactionId !== null
+      ? String(body.transactionId).trim()
+      : '';
+
+  const verifyUrl =
+    transactionId && /^\d+$/.test(transactionId)
+      ? `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(
+          transactionId
+        )}/verify`
+      : `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(
+          paymentReference
+        )}`;
+
+  try {
+    const res = await fetch(verifyUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(FLUTTERWAVE_TIMEOUT_MS),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      status?: string;
+      message?: string;
+      data?: {
+        id?: number | string;
+        tx_ref?: string;
+        status?: string;
+        currency?: string;
+        amount?: number;
+        payment_type?: string;
+      };
+    } | null;
+
+    const tx = data?.data;
+    if (!res.ok || data?.status !== 'success' || tx?.status !== 'successful') {
+      const statusCode =
+        res.status === 401 || res.status === 403
+          ? 502
+          : res.status >= 400 && res.status < 500
+          ? res.status
+          : 402;
+
+      recordPaymentLog({
+        id: `PAYLOG-${crypto.randomUUID()}`,
+        paymentReference,
+        bookingReference: body.bookingReference ?? null,
+        source: body.source ?? 'VERIFY_CALLBACK',
+        gateway: 'Flutterwave',
+        channel: tx?.payment_type ?? null,
+        amountNGN: Math.round(expectedAmountNGN ?? 0),
+        currency: (tx?.currency ?? 'NGN').toUpperCase(),
+        status: 'FAILED',
+        guestName: body.guestName ?? null,
+        guestEmail: body.guestEmail ?? null,
+        location: body.location ?? null,
+        recordedAt: new Date().toISOString(),
       });
-      const data = await res.json();
 
-      if (!res.ok || !data.status || data.data?.status !== 'success') {
-        return NextResponse.json(
-          {
-            verified: false,
-            error: data.message || 'Paystack payment could not be verified.',
-          },
-          { status: 402 }
-        );
-      }
-
-      return NextResponse.json(
+      return jsonNoStore(
         {
-          verified: true,
-          liveGateway: true,
-          gateway,
-          paymentReference,
-          amountNGN: Number(data.data?.amount ?? 0) / 100 || amountNGN,
-          verifiedAt: new Date().toISOString(),
+          verified: false,
+          error:
+            res.status === 401 || res.status === 403
+              ? 'Payment gateway authentication failed.'
+              : data?.message || 'Flutterwave payment could not be verified.',
         },
-        { status: 200 }
+        statusCode
       );
     }
 
-    // Sandbox / local verification response
-    return NextResponse.json(
+    if (tx.tx_ref && tx.tx_ref !== paymentReference) {
+      return jsonNoStore(
+        { verified: false, error: 'Payment reference mismatch.' },
+        409
+      );
+    }
+
+    if (tx.currency && tx.currency.toUpperCase() !== 'NGN') {
+      return jsonNoStore(
+        { verified: false, error: 'Unexpected settlement currency.' },
+        409
+      );
+    }
+
+    const settledAmountNGN = Number(tx.amount);
+    if (!Number.isFinite(settledAmountNGN) || settledAmountNGN <= 0) {
+      return jsonNoStore(
+        { verified: false, error: 'Invalid settled amount from gateway.' },
+        409
+      );
+    }
+
+    if (
+      expectedAmountNGN !== undefined &&
+      settledAmountNGN < Math.round(expectedAmountNGN)
+    ) {
+      return jsonNoStore(
+        { verified: false, error: 'Paid amount is less than booking total.' },
+        409
+      );
+    }
+
+    const resolvedTxId =
+      tx.id !== undefined && tx.id !== null
+        ? String(tx.id)
+        : transactionId || null;
+
+    const verifiedAt = new Date().toISOString();
+    recordPaymentLog({
+      id: `PAYLOG-${crypto.randomUUID()}`,
+      paymentReference,
+      bookingReference: body.bookingReference ?? null,
+      source: body.source ?? 'VERIFY_CALLBACK',
+      gateway: 'Flutterwave',
+      channel: tx.payment_type ?? null,
+      amountNGN: Math.round(settledAmountNGN),
+      currency: 'NGN',
+      status: 'SUCCESS',
+      guestName: body.guestName ?? null,
+      guestEmail: body.guestEmail ?? null,
+      location: body.location ?? null,
+      recordedAt: verifiedAt,
+    });
+
+    return jsonNoStore(
       {
         verified: true,
-        liveGateway: false,
-        gateway,
+        liveGateway: true,
+        gateway: 'Flutterwave',
         paymentReference,
-        amountNGN,
-        verifiedAt: new Date().toISOString(),
+        transactionId: resolvedTxId,
+        amountNGN: settledAmountNGN,
+        verifiedAt,
       },
-      { status: 200 }
+      200
     );
-  } catch {
-    return NextResponse.json(
-      { error: 'Invalid payment verification payload.' },
-      { status: 400 }
+  } catch (err) {
+    const isTimeout =
+      err instanceof DOMException && err.name === 'TimeoutError';
+    return jsonNoStore(
+      {
+        verified: false,
+        error: isTimeout
+          ? 'Payment verification timed out. Please try again.'
+          : 'Unable to reach payment gateway for verification.',
+      },
+      isTimeout ? 504 : 502
     );
   }
 }

@@ -19,6 +19,10 @@ export type PickupRideOption =
   | 'AIRPORT_PICKUP'
   | 'ANY_LOCATION_PICKUP';
 
+const DEFAULT_GATEWAY: PaymentGateway = 'Flutterwave';
+const PENDING_CHECKOUT_STORAGE_KEY = 'abmato_pending_checkout';
+const CONFIRMED_BOOKINGS_STORAGE_KEY = 'abmato_confirmed_bookings';
+
 const PICKUP_RIDE_FEES_NGN: Record<PickupRideOption, number> = {
   NONE: 0,
   AIRPORT_PICKUP: 25000,
@@ -52,27 +56,52 @@ interface ModalDragOffset {
   y: number;
 }
 
+interface PendingCheckoutPayload {
+  unitId: string;
+  checkIn: string;
+  checkOut: string;
+  guests: number;
+  guest: GuestInfo;
+  quote: BookingRecord['quote'];
+  gateway: PaymentGateway;
+  paymentReference: string;
+  currency: CurrencyCode;
+  createdAt: string;
+}
+
 const GATEWAYS: Array<{
   id: PaymentGateway;
   label: string;
   subtitle: string;
 }> = [
   {
-    id: 'Paystack',
-    label: 'Paystack',
-    subtitle: 'NGN & International Cards, Bank Transfer, USSD',
-  },
-  {
     id: 'Flutterwave',
     label: 'Flutterwave',
-    subtitle: 'Global Cards, Mobile Money & Pan-African Rails',
-  },
-  {
-    id: 'Stripe',
-    label: 'Stripe',
-    subtitle: 'International Visa, Mastercard, Amex & Apple/Google Pay',
+    subtitle:
+      'Auto-selected • NGN & Global Cards, Bank Transfer, USSD & Mobile Money',
   },
 ];
+
+function persistConfirmedBookingToSession(record: BookingRecord) {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.sessionStorage.getItem(CONFIRMED_BOOKINGS_STORAGE_KEY);
+    const existing = raw ? (JSON.parse(raw) as BookingRecord[]) : [];
+    const filtered = Array.isArray(existing)
+      ? existing.filter(
+          (item) =>
+            item.bookingReference !== record.bookingReference &&
+            item.paymentReference !== record.paymentReference
+        )
+      : [];
+    window.sessionStorage.setItem(
+      CONFIRMED_BOOKINGS_STORAGE_KEY,
+      JSON.stringify([record, ...filtered].slice(0, 50))
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export default function BookingModal({
   unit,
@@ -86,7 +115,7 @@ export default function BookingModal({
   const [checkIn, setCheckIn] = useState(initialCheckIn);
   const [checkOut, setCheckOut] = useState(initialCheckOut);
   const [guests, setGuests] = useState(initialGuests);
-  const [gateway, setGateway] = useState<PaymentGateway>('Paystack');
+  const [gateway, setGateway] = useState<PaymentGateway>(DEFAULT_GATEWAY);
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -114,6 +143,150 @@ export default function BookingModal({
   const [confirmedRecord, setConfirmedRecord] = useState<BookingRecord | null>(
     null
   );
+
+  useEffect(() => {
+    if (unit) {
+      setGateway(DEFAULT_GATEWAY);
+      setFormError(null);
+    }
+  }, [unit]);
+
+  // Verify and finalize reservation when returning from Flutterwave redirect
+  useEffect(() => {
+    if (!unit || typeof window === 'undefined') return;
+
+    const params = new URLSearchParams(window.location.search);
+    const paymentFlag = params.get('payment');
+    const txRefParam = params.get('tx_ref')?.trim() ?? '';
+    const txIdParam = params.get('transaction_id')?.trim() ?? '';
+    const statusParam = params.get('status')?.trim().toLowerCase() ?? '';
+
+    if (paymentFlag !== 'flutterwave' && !txRefParam && !txIdParam) {
+      return;
+    }
+
+    const rawPending = window.sessionStorage.getItem(
+      PENDING_CHECKOUT_STORAGE_KEY
+    );
+    if (!rawPending) return;
+
+    let pending: PendingCheckoutPayload | null = null;
+    try {
+      pending = JSON.parse(rawPending) as PendingCheckoutPayload;
+    } catch {
+      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      return;
+    }
+
+    if (!pending || pending.unitId !== unit.id) return;
+
+    const resolvedRef = txRefParam || pending.paymentReference;
+    if (!resolvedRef) return;
+
+    if (statusParam === 'cancelled' || statusParam === 'failed') {
+      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      setFormError(
+        'Flutterwave payment was not completed. No reservation was locked.'
+      );
+      return;
+    }
+
+    let cancelled = false;
+    setIsProcessing(true);
+    setFormError(null);
+
+    const finalizeAfterRedirect = async () => {
+      try {
+        const verifyRes = await fetch('/api/payments/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            gateway: DEFAULT_GATEWAY,
+            paymentReference: resolvedRef,
+            transactionId: txIdParam || undefined,
+            amountNGN: pending.quote.totalAmountNGN,
+            guestName: pending.guest.fullName,
+            guestEmail: pending.guest.email,
+            location: unit.location,
+            source: 'INITIAL_BOOKING',
+          }),
+        });
+
+        const verifyData = await verifyRes.json().catch(() => null);
+        if (cancelled) return;
+
+        if (!verifyRes.ok || !verifyData?.verified) {
+          setFormError(
+            verifyData?.error ||
+              'Flutterwave payment could not be verified yet.'
+          );
+          setIsProcessing(false);
+          return;
+        }
+
+        let finalRecord: BookingRecord = {
+          bookingReference: `ABM-2026-${Math.floor(
+            100000 + (Number(pending.quote.totalAmountNGN) % 899999)
+          )}`,
+          unit,
+          guest: pending.guest,
+          quote: pending.quote,
+          gateway: DEFAULT_GATEWAY,
+          paymentReference: resolvedRef,
+          status: 'CONFIRMED',
+          createdAt: pending.createdAt || new Date().toISOString(),
+        };
+
+        try {
+          const bookingRes = await fetch('/api/bookings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              unitId: unit.id,
+              checkIn: pending.checkIn,
+              checkOut: pending.checkOut,
+              guests: pending.guests,
+              guest: pending.guest,
+              gateway: DEFAULT_GATEWAY,
+              paymentReference: resolvedRef,
+              currency: pending.currency,
+              bookingSource: 'INITIAL_BOOKING',
+            }),
+          });
+          const bookingData = await bookingRes.json().catch(() => null);
+          if (bookingRes.ok && bookingData?.booking) {
+            finalRecord = bookingData.booking as BookingRecord;
+          }
+        } catch {
+          // Keep verified local confirmation record fallback
+        }
+
+        persistConfirmedBookingToSession(finalRecord);
+        window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('payment');
+        cleanUrl.searchParams.delete('status');
+        cleanUrl.searchParams.delete('tx_ref');
+        cleanUrl.searchParams.delete('transaction_id');
+        window.history.replaceState({}, '', cleanUrl.toString());
+
+        if (cancelled) return;
+        setIsProcessing(false);
+        setConfirmedRecord(finalRecord);
+        onBookingConfirmed(finalRecord);
+      } catch {
+        if (cancelled) return;
+        setFormError('Network error while verifying Flutterwave payment.');
+        setIsProcessing(false);
+      }
+    };
+
+    void finalizeAfterRedirect();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [unit, onBookingConfirmed]);
 
   useEffect(() => {
     if (!isDragging) return;
@@ -239,49 +412,8 @@ export default function BookingModal({
     setIsProcessing(true);
 
     try {
-      let paymentReference = `${gateway.toUpperCase()}-TX-${Date.now()}`;
-
-      const initRes = await fetch('/api/payments/initialize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          gateway,
-          amountNGN: totalNGN,
-          currency,
-          customerEmail: cleanEmail,
-          customerName: cleanName,
-        }),
-      });
-
-      const initData = await initRes.json();
-      if (!initRes.ok) {
-        setFormError(
-          initData.error || 'Could not initialize payment checkout.'
-        );
-        setIsProcessing(false);
-        return;
-      }
-
-      if (typeof initData.paymentReference === 'string' && initData.paymentReference) {
-        paymentReference = initData.paymentReference;
-      }
-
-      const verifyRes = await fetch('/api/payments/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          gateway,
-          paymentReference,
-          amountNGN: totalNGN,
-        }),
-      });
-
-      const verifyData = await verifyRes.json();
-      if (!verifyRes.ok || verifyData.verified === false) {
-        setFormError(verifyData.error || 'Payment verification failed.');
-        setIsProcessing(false);
-        return;
-      }
+      const selectedGateway: PaymentGateway = DEFAULT_GATEWAY;
+      setGateway(selectedGateway);
 
       const guestInfo: GuestInfo = {
         fullName: cleanName,
@@ -291,49 +423,74 @@ export default function BookingModal({
         specialRequests: composedRequests,
       };
 
-      const fallbackReference = `ABM-2026-${Math.floor(
-        100000 + (totalNGN % 899999)
-      )}`;
+      const redirectUrl =
+        typeof window !== 'undefined'
+          ? `${window.location.origin}/?payment=flutterwave`
+          : undefined;
 
-      let finalRecord: BookingRecord = {
-        bookingReference: fallbackReference,
-        unit,
-        guest: guestInfo,
-        quote,
-        gateway,
-        paymentReference,
-        status: 'CONFIRMED',
-        createdAt: '2026-12-12T16:55:00.000Z',
-      };
+      const initRes = await fetch('/api/payments/initialize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          gateway: selectedGateway,
+          amountNGN: totalNGN,
+          currency,
+          customerEmail: cleanEmail,
+          customerName: cleanName,
+          redirectUrl,
+        }),
+      });
 
-      try {
-        const bookingRes = await fetch('/api/bookings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            unitId: unit.id,
-            checkIn,
-            checkOut,
-            guests,
-            guest: guestInfo,
-            gateway,
-            paymentReference,
-            displayCurrency: currency,
-          }),
-        });
-        const bookingData = await bookingRes.json();
-        if (bookingRes.ok && bookingData.booking) {
-          finalRecord = bookingData.booking as BookingRecord;
-        }
-      } catch {
-        // Keep local confirmed record fallback
+      const initData = await initRes.json().catch(() => null);
+      if (!initRes.ok) {
+        setFormError(
+          initData?.error || 'Could not initialize Flutterwave checkout.'
+        );
+        setIsProcessing(false);
+        return;
       }
 
-      setIsProcessing(false);
-      setConfirmedRecord(finalRecord);
-      onBookingConfirmed(finalRecord);
+      const paymentReference =
+        typeof initData?.paymentReference === 'string' &&
+        initData.paymentReference
+          ? initData.paymentReference
+          : `${selectedGateway.toUpperCase()}-TX-${Date.now()}`;
+
+      const authorizationUrl =
+        typeof initData?.authorizationUrl === 'string'
+          ? initData.authorizationUrl
+          : '';
+
+      if (!authorizationUrl) {
+        setFormError(
+          'Flutterwave hosted checkout link was not returned. Please try again.'
+        );
+        setIsProcessing(false);
+        return;
+      }
+
+      const pendingPayload: PendingCheckoutPayload = {
+        unitId: unit.id,
+        checkIn,
+        checkOut,
+        guests,
+        guest: guestInfo,
+        quote,
+        gateway: selectedGateway,
+        paymentReference,
+        currency,
+        createdAt: new Date().toISOString(),
+      };
+
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.setItem(
+          PENDING_CHECKOUT_STORAGE_KEY,
+          JSON.stringify(pendingPayload)
+        );
+        window.location.assign(authorizationUrl);
+      }
     } catch {
-      setFormError('Network error while initializing payment.');
+      setFormError('Network error while initializing Flutterwave payment.');
       setIsProcessing(false);
     }
   };
@@ -674,34 +831,26 @@ export default function BookingModal({
                 </div>
               </div>
 
-              {/* Payment Gateway Selector */}
+              {/* Payment Gateway (Auto-Selected) */}
               <div className="space-y-2.5">
                 <h3 className="font-serif text-base font-bold text-stone-900 border-b border-stone-200 pb-2">
-                  Select Payment Gateway
+                  Payment Gateway
                 </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {GATEWAYS.map((item) => {
-                    const active = gateway === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => setGateway(item.id)}
-                        className={`text-left p-3 rounded-lg border transition ${
-                          active
-                            ? 'border-[#dfa974] bg-amber-50/70 ring-1 ring-[#dfa974]'
-                            : 'border-stone-200 hover:border-stone-300 bg-white'
-                        }`}
-                      >
-                        <p className="font-bold text-sm text-stone-900">
-                          {item.label}
-                        </p>
-                        <p className="text-[11px] text-stone-500 mt-0.5 leading-snug">
-                          {item.subtitle}
-                        </p>
-                      </button>
-                    );
-                  })}
+                <div className="grid grid-cols-1 gap-3">
+                  {GATEWAYS.map((item) => (
+                    <div
+                      key={item.id}
+                      aria-selected="true"
+                      className="text-left p-3.5 rounded-lg border border-[#dfa974] bg-amber-50/70 ring-1 ring-[#dfa974]"
+                    >
+                      <p className="font-bold text-sm text-stone-900">
+                        {item.label}
+                      </p>
+                      <p className="text-[11px] text-stone-500 mt-0.5 leading-snug">
+                        {item.subtitle}
+                      </p>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -792,8 +941,8 @@ export default function BookingModal({
                 </button>
 
                 <p className="text-[11px] text-center text-stone-500">
-                  Instant reservation lock upon payment confirmation with Abmato
-                  Vacation Home.
+                  Instant reservation lock upon Flutterwave payment confirmation
+                  with Abmato Vacation Home.
                 </p>
               </div>
             </div>

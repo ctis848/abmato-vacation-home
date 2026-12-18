@@ -298,7 +298,7 @@ export const ABMATO_PROPERTIES: PropertyUnit[] = [
     category: 'Event Hall',
     city: 'Abuja, FCT',
     country: 'Nigeria',
-    maxGuests: 80,
+    maxGuests: 25,
     bedrooms: 0,
     bathrooms: 2,
     sizeSqm: 180,

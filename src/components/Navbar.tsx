@@ -85,6 +85,9 @@ export default function Navbar({
           <Link href="/#rooms" className="hover:text-[#dfa974] transition">
             Rooms
           </Link>
+          <Link href="/#menu-chart" className="hover:text-[#dfa974] transition">
+            Menu Chart
+          </Link>
           <Link href="/#services" className="hover:text-[#dfa974] transition">
             Services
           </Link>
@@ -155,6 +158,13 @@ export default function Navbar({
             className="block py-1 hover:text-[#dfa974]"
           >
             Rooms
+          </Link>
+          <Link
+            href="/#menu-chart"
+            onClick={() => setMobileMenuOpen(false)}
+            className="block py-1 hover:text-[#dfa974]"
+          >
+            Menu Chart
           </Link>
           <Link
             href="/#services"

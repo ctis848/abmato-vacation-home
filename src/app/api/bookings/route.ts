@@ -1,11 +1,14 @@
+import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { ABMATO_PROPERTIES } from '@/data/properties';
+import { createMySqlConnection } from '@/lib/db';
 import {
   calculateBookingQuote,
   calculateNights,
   convertFromNGN,
   isDateRangeAvailable,
 } from '@/lib/pricing';
+import { recordPaymentLog } from '@/app/api/payments/log/route';
 import {
   BookingRecord,
   CurrencyCode,
@@ -14,10 +17,9 @@ import {
   PropertyUnit,
 } from '@/types/booking';
 
-const VALID_GATEWAYS: PaymentGateway[] = ['Paystack', 'Flutterwave', 'Stripe'];
+const VALID_GATEWAYS: PaymentGateway[] = ['Flutterwave'];
 const VALID_CURRENCIES: CurrencyCode[] = ['NGN', 'USD', 'EUR', 'GBP'];
 
-// In-memory store used immediately and as fallback when MySQL is not yet connected
 const confirmedBookings: BookingRecord[] = [];
 
 interface CreateBookingRequestBody {
@@ -26,8 +28,34 @@ interface CreateBookingRequestBody {
   checkOut?: string;
   guests?: number;
   gateway?: PaymentGateway;
+  paymentReference?: string;
   currency?: CurrencyCode;
+  displayCurrency?: CurrencyCode;
+  bookingSource?: 'INITIAL_BOOKING' | 'WALK_IN';
   guest?: Partial<GuestInfo>;
+}
+
+interface MySqlBookingRow {
+  booking_reference: string;
+  unit_id: string;
+  guest_full_name: string;
+  guest_email: string;
+  guest_phone: string;
+  guest_country: string;
+  special_requests: string | null;
+  check_in: string;
+  check_out: string;
+  nights: number;
+  guests: number;
+  nightly_subtotal_ngn: number;
+  cleaning_fee_ngn: number;
+  service_fee_ngn: number;
+  tax_ngn: number;
+  total_amount_ngn: number;
+  status: BookingRecord['status'];
+  created_at: string | Date;
+  payment_reference: string | null;
+  gateway: PaymentGateway | null;
 }
 
 function getEffectiveUnitAvailability(unit: PropertyUnit): PropertyUnit {
@@ -48,103 +76,172 @@ async function tryPersistToMySql(
   record: BookingRecord,
   displayCurrency: CurrencyCode
 ): Promise<boolean> {
-  const host = process.env.DATABASE_HOST?.trim();
-  const database = process.env.DATABASE_NAME?.trim();
-  const user = process.env.DATABASE_USER?.trim();
-
-  if (!host || !database || !user) {
+  const connection = await createMySqlConnection();
+  if (!connection) {
     return false;
   }
 
   try {
-    const mysqlModule = await Function(
-      'name',
-      'return import(name);'
-    )('mysql2/promise');
+    await connection.beginTransaction();
 
-    const connection = await mysqlModule.createConnection({
-      host,
-      port: Number(process.env.DATABASE_PORT || 3306),
-      database,
-      user,
-      password: process.env.DATABASE_PASSWORD ?? '',
-    });
-
-    try {
-      await connection.beginTransaction();
-
-      const [insertBookingResult] = await connection.execute(
-        `INSERT INTO bookings (
-          booking_reference, unit_id, guest_full_name, guest_email, guest_phone,
-          guest_country, special_requests, check_in, check_out, nights, guests,
-          nightly_subtotal_ngn, cleaning_fee_ngn, service_fee_ngn, tax_ngn,
-          total_amount_ngn, display_currency, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          record.bookingReference,
-          record.unit.id,
-          record.guest.fullName,
-          record.guest.email,
-          record.guest.phone,
-          record.guest.country,
-          record.guest.specialRequests ?? null,
-          record.quote.checkIn,
-          record.quote.checkOut,
-          record.quote.nights,
-          record.quote.guests,
-          record.quote.nightlySubtotalNGN,
-          record.quote.cleaningFeeNGN,
-          record.quote.serviceFeeNGN,
-          record.quote.taxNGN,
-          record.quote.totalAmountNGN,
-          displayCurrency,
-          record.status,
-        ]
-      );
-
-      const bookingId = insertBookingResult.insertId;
-      const chargedAmount = convertFromNGN(
+    const [insertBookingResult] = await connection.execute(
+      `INSERT INTO bookings (
+        booking_reference, unit_id, guest_full_name, guest_email, guest_phone,
+        guest_country, special_requests, check_in, check_out, nights, guests,
+        nightly_subtotal_ngn, cleaning_fee_ngn, service_fee_ngn, tax_ngn,
+        total_amount_ngn, display_currency, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        record.bookingReference,
+        record.unit.id,
+        record.guest.fullName,
+        record.guest.email,
+        record.guest.phone,
+        record.guest.country,
+        record.guest.specialRequests ?? null,
+        record.quote.checkIn,
+        record.quote.checkOut,
+        record.quote.nights,
+        record.quote.guests,
+        record.quote.nightlySubtotalNGN,
+        record.quote.cleaningFeeNGN,
+        record.quote.serviceFeeNGN,
+        record.quote.taxNGN,
         record.quote.totalAmountNGN,
-        displayCurrency
-      );
+        displayCurrency,
+        record.status,
+      ]
+    );
 
-      await connection.execute(
-        `INSERT INTO payment_transactions (
-          booking_id, payment_reference, gateway, currency,
-          amount_ngn, charged_amount, gateway_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          bookingId,
-          record.paymentReference,
-          record.gateway,
-          displayCurrency,
-          record.quote.totalAmountNGN,
-          chargedAmount,
-          'SUCCESS',
-        ]
-      );
+    const bookingId = (insertBookingResult as { insertId: number }).insertId;
+    const chargedAmount = convertFromNGN(
+      record.quote.totalAmountNGN,
+      displayCurrency
+    );
 
-      await connection.commit();
-      return true;
-    } catch {
-      await connection.rollback();
-      return false;
-    } finally {
-      await connection.end();
-    }
+    await connection.execute(
+      `INSERT INTO payment_transactions (
+        booking_id, payment_reference, gateway, currency,
+        amount_ngn, charged_amount, gateway_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bookingId,
+        record.paymentReference,
+        record.gateway,
+        displayCurrency,
+        record.quote.totalAmountNGN,
+        chargedAmount,
+        'SUCCESS',
+      ]
+    );
+
+    await connection.commit();
+    return true;
   } catch {
+    await connection.rollback();
     return false;
+  } finally {
+    await connection.end();
   }
+}
+
+async function fetchBookingsFromMySql(): Promise<BookingRecord[]> {
+  const connection = await createMySqlConnection();
+  if (!connection) {
+    return [];
+  }
+
+  try {
+    const [rows] = await connection.execute(
+      `SELECT
+        b.booking_reference, b.unit_id, b.guest_full_name, b.guest_email,
+        b.guest_phone, b.guest_country, b.special_requests, b.check_in,
+        b.check_out, b.nights, b.guests, b.nightly_subtotal_ngn,
+        b.cleaning_fee_ngn, b.service_fee_ngn, b.tax_ngn, b.total_amount_ngn,
+        b.status, b.created_at,
+        pt.payment_reference, pt.gateway
+      FROM bookings b
+      LEFT JOIN payment_transactions pt ON pt.booking_id = b.id
+      ORDER BY b.id DESC
+      LIMIT 200`
+    );
+
+    if (!Array.isArray(rows)) return [];
+
+    const mapped: BookingRecord[] = [];
+    for (const rawRow of rows as MySqlBookingRow[]) {
+      const unit = ABMATO_PROPERTIES.find((item) => item.id === rawRow.unit_id);
+      if (!unit) continue;
+
+      mapped.push({
+        bookingReference: rawRow.booking_reference,
+        unit,
+        guest: {
+          fullName: rawRow.guest_full_name,
+          email: rawRow.guest_email,
+          phone: rawRow.guest_phone,
+          country: rawRow.guest_country || 'Nigeria',
+          specialRequests: rawRow.special_requests ?? undefined,
+        },
+        quote: {
+          unitId: unit.id,
+          checkIn: String(rawRow.check_in).slice(0, 10),
+          checkOut: String(rawRow.check_out).slice(0, 10),
+          nights: Number(rawRow.nights),
+          guests: Number(rawRow.guests),
+          nightlySubtotalNGN: Number(rawRow.nightly_subtotal_ngn),
+          cleaningFeeNGN: Number(rawRow.cleaning_fee_ngn),
+          serviceFeeNGN: Number(rawRow.service_fee_ngn),
+          taxNGN: Number(rawRow.tax_ngn),
+          totalAmountNGN: Number(rawRow.total_amount_ngn),
+        },
+        gateway: 'Flutterwave',
+        paymentReference:
+          rawRow.payment_reference || `FLW-${rawRow.booking_reference}`,
+        status: rawRow.status,
+        createdAt:
+          rawRow.created_at instanceof Date
+            ? rawRow.created_at.toISOString()
+            : String(rawRow.created_at),
+      });
+    }
+
+    return mapped;
+  } catch {
+    return [];
+  } finally {
+    await connection.end();
+  }
+}
+
+async function getMergedBookings(): Promise<BookingRecord[]> {
+  const dbBookings = await fetchBookingsFromMySql();
+  const byRef = new Map<string, BookingRecord>();
+
+  for (const b of confirmedBookings) {
+    byRef.set(b.bookingReference.toUpperCase(), b);
+  }
+  for (const b of dbBookings) {
+    byRef.set(b.bookingReference.toUpperCase(), b);
+  }
+
+  return Array.from(byRef.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
 }
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const reference = searchParams.get('reference')?.trim();
   const email = searchParams.get('email')?.trim();
+  const allBookings = await getMergedBookings();
 
   if (reference) {
-    const match = confirmedBookings.find(
-      (b) => b.bookingReference.toLowerCase() === reference.toLowerCase()
+    const refLower = reference.toLowerCase();
+    const match = allBookings.find(
+      (b) =>
+        b.bookingReference.toLowerCase() === refLower ||
+        b.paymentReference.toLowerCase() === refLower
     );
     if (!match) {
       return NextResponse.json(
@@ -156,7 +253,7 @@ export async function GET(request: NextRequest) {
   }
 
   if (email) {
-    const matches = confirmedBookings.filter(
+    const matches = allBookings.filter(
       (b) => b.guest.email.toLowerCase() === email.toLowerCase()
     );
     return NextResponse.json(
@@ -170,8 +267,8 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json(
     {
-      count: confirmedBookings.length,
-      bookings: confirmedBookings,
+      count: allBookings.length,
+      bookings: allBookings,
     },
     { status: 200 }
   );
@@ -185,10 +282,14 @@ export async function POST(request: NextRequest) {
     const checkIn = body.checkIn?.trim() ?? '';
     const checkOut = body.checkOut?.trim() ?? '';
     const guests = Number(body.guests ?? 0);
-    const gateway = body.gateway;
+    const gateway: PaymentGateway =
+      body.gateway && VALID_GATEWAYS.includes(body.gateway)
+        ? body.gateway
+        : 'Flutterwave';
+    const rawCurrency = body.displayCurrency ?? body.currency;
     const displayCurrency: CurrencyCode =
-      body.currency && VALID_CURRENCIES.includes(body.currency)
-        ? body.currency
+      rawCurrency && VALID_CURRENCIES.includes(rawCurrency)
+        ? rawCurrency
         : 'NGN';
 
     if (!unitId) {
@@ -203,16 +304,6 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         { error: 'Selected room or vacation apartment does not exist.' },
         { status: 404 }
-      );
-    }
-
-    if (!gateway || !VALID_GATEWAYS.includes(gateway)) {
-      return NextResponse.json(
-        {
-          error:
-            'Select a valid payment gateway (Paystack, Flutterwave, or Stripe).',
-        },
-        { status: 400 }
       );
     }
 
@@ -270,7 +361,9 @@ export async function POST(request: NextRequest) {
     const now = new Date();
     const randomSuffix = Math.floor(100000 + Math.random() * 900000);
     const bookingReference = `ABM-${now.getFullYear()}-${randomSuffix}`;
-    const paymentReference = `${gateway.toUpperCase()}-TX-${randomSuffix}`;
+    const paymentReference =
+      body.paymentReference?.trim() ||
+      `${gateway.toUpperCase()}-TX-${randomSuffix}`;
 
     const record: BookingRecord = {
       bookingReference,
@@ -293,7 +386,33 @@ export async function POST(request: NextRequest) {
       record,
       displayCurrency
     );
-    confirmedBookings.unshift(record);
+
+    const existingIdx = confirmedBookings.findIndex(
+      (b) =>
+        b.bookingReference.toUpperCase() === bookingReference.toUpperCase() ||
+        b.paymentReference.toLowerCase() === paymentReference.toLowerCase()
+    );
+    if (existingIdx >= 0) {
+      confirmedBookings[existingIdx] = record;
+    } else {
+      confirmedBookings.unshift(record);
+    }
+
+    recordPaymentLog({
+      id: `PAYLOG-${crypto.randomUUID()}`,
+      paymentReference,
+      bookingReference,
+      source: body.bookingSource ?? 'INITIAL_BOOKING',
+      gateway: 'Flutterwave',
+      channel: 'Hosted Checkout',
+      amountNGN: Math.round(quote.totalAmountNGN),
+      currency: displayCurrency,
+      status: 'SUCCESS',
+      guestName: fullName,
+      guestEmail: email,
+      location: baseUnit.location,
+      recordedAt: now.toISOString(),
+    });
 
     return NextResponse.json(
       {

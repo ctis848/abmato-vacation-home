@@ -1,17 +1,18 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ABMATO_LOCATIONS,
   ABMATO_PROPERTIES,
   ABMATO_SERVICE_MENU,
-  ServiceMenuItem,
 } from '@/data/properties';
 import { formatMoneyFromNGN } from '@/lib/pricing';
 import {
   CurrencyCode,
   HospitalityServiceRequest,
   LocationName,
+  MenuChartItem,
+  MenuPaymentMode,
   ServiceDepartment,
 } from '@/types/booking';
 
@@ -44,7 +45,18 @@ export default function HospitalityServiceModal({
   const [roomOrApartment, setRoomOrApartment] = useState<string>(
     locationUnits[0]?.name ?? 'Abmato Abuja - Room 101'
   );
+  const [bookingReference, setBookingReference] = useState<string>('');
   const [guestName, setGuestName] = useState<string>('');
+  const [paymentMode, setPaymentMode] =
+    useState<MenuPaymentMode>('BILL_TO_ROOM');
+  const [paymentReference, setPaymentReference] = useState<string>('');
+  const [menuItems, setMenuItems] = useState<MenuChartItem[]>(() =>
+    ABMATO_SERVICE_MENU.map((m) => ({
+      ...m,
+      isAvailable: true,
+      updatedAt: '2026-12-12T08:00:00.000Z',
+    }))
+  );
   const [selectedMenuIds, setSelectedMenuIds] = useState<string[]>([]);
   const [customNotes, setCustomNotes] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -52,24 +64,35 @@ export default function HospitalityServiceModal({
   const [submittedRequest, setSubmittedRequest] =
     useState<HospitalityServiceRequest | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    fetch('/api/menu-chart', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !Array.isArray(data?.items) || data.items.length === 0)
+          return;
+        setMenuItems(data.items as MenuChartItem[]);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const deptMenuItems = useMemo(
-    () =>
-      ABMATO_SERVICE_MENU.filter((m: ServiceMenuItem) => m.department === department),
-    [department]
+    () => menuItems.filter((m) => m.isAvailable && m.department === department),
+    [menuItems, department]
   );
 
   const selectedItems = useMemo(
-    () =>
-      ABMATO_SERVICE_MENU.filter((m: ServiceMenuItem) =>
-        selectedMenuIds.includes(m.id)
-      ),
-    [selectedMenuIds]
+    () => menuItems.filter((m) => selectedMenuIds.includes(m.id)),
+    [menuItems, selectedMenuIds]
   );
 
   const estimatedTotalNGN = useMemo(
     () =>
       selectedItems.reduce(
-        (sum: number, item: ServiceMenuItem) => sum + item.priceNGN,
+        (sum, item) => sum + (Number(item.priceNGN) || 0),
         0
       ),
     [selectedItems]
@@ -95,7 +118,7 @@ export default function HospitalityServiceModal({
 
     const summary =
       selectedItems.length > 0
-        ? selectedItems.map((i: ServiceMenuItem) => i.name).join(', ')
+        ? selectedItems.map((i) => i.name).join(', ')
         : customNotes.trim() || `${department} Request`;
 
     if (!guestName.trim()) {
@@ -111,10 +134,16 @@ export default function HospitalityServiceModal({
         body: JSON.stringify({
           location,
           roomOrApartment,
+          bookingReference: bookingReference.trim() || undefined,
           guestName: guestName.trim(),
           department,
           itemsSummary: summary,
           estimatedTotalNGN,
+          paymentMode,
+          paymentReference:
+            paymentMode === 'PAID_UPFRONT'
+              ? paymentReference.trim() || `PAID-${Date.now()}`
+              : undefined,
           notes: customNotes.trim() || undefined,
         }),
       });
@@ -141,7 +170,7 @@ export default function HospitalityServiceModal({
         <div className="bg-[#19191a] text-white px-6 py-4 flex items-center justify-between">
           <div>
             <p className="text-[11px] uppercase tracking-[0.2em] text-[#dfa974] font-bold">
-              Abmato Vacation Home &bull; Guest Hospitality
+              Abmato Vacation Home &bull; Menu Chart &amp; Guest Hospitality
             </p>
             <h3 className="font-serif text-xl font-bold mt-0.5">
               Room Service, Bar &amp; Kitchen Request
@@ -160,7 +189,8 @@ export default function HospitalityServiceModal({
           <div className="p-6 space-y-4 text-sm">
             <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-4 space-y-1">
               <p className="text-xs uppercase tracking-wider font-bold text-emerald-800">
-                Request Received &bull; {submittedRequest.requestId}
+                Request Sent to Kitchen &amp; Frontdesk &bull;{' '}
+                {submittedRequest.requestId}
               </p>
               <p className="font-serif text-lg font-bold text-stone-900">
                 {submittedRequest.department} — {submittedRequest.location}
@@ -172,7 +202,15 @@ export default function HospitalityServiceModal({
                 <strong>Items:</strong> {submittedRequest.itemsSummary}
               </p>
               <p className="text-stone-700">
-                <strong>Estimated Total:</strong>{' '}
+                <strong>Billing Status:</strong>{' '}
+                {submittedRequest.paymentMode === 'PAID_UPFRONT'
+                  ? 'Paid During Request (Not added to Guest Bill)'
+                  : submittedRequest.estimatedTotalNGN > 0
+                  ? 'Listed on Guest Bill'
+                  : 'Complimentary'}
+              </p>
+              <p className="text-stone-700">
+                <strong>Total:</strong>{' '}
                 {submittedRequest.estimatedTotalNGN === 0
                   ? 'Complimentary'
                   : formatMoneyFromNGN(
@@ -251,25 +289,40 @@ export default function HospitalityServiceModal({
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-stone-600 mb-1">
-                Guest Name
-              </label>
-              <input
-                type="text"
-                value={guestName}
-                onChange={(e) => setGuestName(e.target.value)}
-                className="w-full border border-stone-300 rounded px-3 py-2 text-sm"
-                required
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-600 mb-1">
+                  Guest Name
+                </label>
+                <input
+                  type="text"
+                  value={guestName}
+                  onChange={(e) => setGuestName(e.target.value)}
+                  className="w-full border border-stone-300 rounded px-3 py-2 text-sm"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-600 mb-1">
+                  Booking Reference (Optional for Guest Bill)
+                </label>
+                <input
+                  type="text"
+                  value={bookingReference}
+                  onChange={(e) => setBookingReference(e.target.value)}
+                  placeholder="e.g. ABM-2026-..."
+                  className="w-full border border-stone-300 rounded px-3 py-2 text-sm"
+                />
+              </div>
             </div>
 
             <div className="space-y-2">
               <p className="text-xs font-semibold text-stone-600">
-                {department} Menu Options
+                Available {department} Menu Chart
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {deptMenuItems.map((item: ServiceMenuItem) => {
+                {deptMenuItems.map((item) => {
                   const checked = selectedMenuIds.includes(item.id);
                   return (
                     <label
@@ -305,6 +358,43 @@ export default function HospitalityServiceModal({
               </div>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-[#f9f8f6] border border-stone-200 rounded-lg p-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Payment Option
+                </label>
+                <select
+                  value={paymentMode}
+                  onChange={(e) =>
+                    setPaymentMode(e.target.value as MenuPaymentMode)
+                  }
+                  className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                >
+                  <option value="BILL_TO_ROOM">
+                    Add to Guest Bill (Pay Later)
+                  </option>
+                  <option value="PAID_UPFRONT">
+                    Paid During Request (Skip Guest Bill)
+                  </option>
+                </select>
+              </div>
+
+              {paymentMode === 'PAID_UPFRONT' && (
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">
+                    Payment Receipt / Reference
+                  </label>
+                  <input
+                    type="text"
+                    value={paymentReference}
+                    onChange={(e) => setPaymentReference(e.target.value)}
+                    placeholder="Flutterwave / payment ref"
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                  />
+                </div>
+              )}
+            </div>
+
             <div>
               <label className="block text-xs font-semibold text-stone-600 mb-1">
                 Special Instructions / Custom Request
@@ -325,7 +415,11 @@ export default function HospitalityServiceModal({
 
             <div className="border-t border-stone-200 pt-3 flex items-center justify-between">
               <div>
-                <p className="text-xs text-stone-500">Estimated Total</p>
+                <p className="text-xs text-stone-500">
+                  {paymentMode === 'PAID_UPFRONT'
+                    ? 'Paid During Request'
+                    : 'Added to Guest Bill'}
+                </p>
                 <p className="text-lg font-bold text-[#dfa974]">
                   {estimatedTotalNGN === 0
                     ? 'Complimentary'

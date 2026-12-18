@@ -6,6 +6,7 @@ export type ActionRbacPermission =
   | 'MANAGE_PROPERTIES'
   | 'MANAGE_FX_RATES'
   | 'MANAGE_SERVICE_REQUESTS'
+  | 'MANAGE_MENU_CHART'
   | 'VIEW_AUDIT_LOGS'
   | 'EDIT_UNIT_PRICE'
   | 'EDIT_ROOM_PRICE'
@@ -18,6 +19,7 @@ export type TabRbacPermission =
   | 'TAB_INVENTORY'
   | 'TAB_BOOKINGS'
   | 'TAB_SERVICE'
+  | 'TAB_MENU_CHART'
   | 'TAB_PURCHASE'
   | 'TAB_STAFF'
   | 'TAB_PERMISSIONS';
@@ -30,6 +32,7 @@ export const ACTION_RBAC_PERMISSIONS: ActionRbacPermission[] = [
   'MANAGE_PROPERTIES',
   'MANAGE_FX_RATES',
   'MANAGE_SERVICE_REQUESTS',
+  'MANAGE_MENU_CHART',
   'VIEW_AUDIT_LOGS',
   'EDIT_UNIT_PRICE',
   'EDIT_ROOM_PRICE',
@@ -43,6 +46,7 @@ export const TAB_RBAC_PERMISSIONS: TabRbacPermission[] = [
   'TAB_INVENTORY',
   'TAB_BOOKINGS',
   'TAB_SERVICE',
+  'TAB_MENU_CHART',
   'TAB_PURCHASE',
   'TAB_STAFF',
   'TAB_PERMISSIONS',

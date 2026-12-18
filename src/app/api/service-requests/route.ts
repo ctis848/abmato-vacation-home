@@ -2,12 +2,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   HospitalityServiceRequest,
   LocationName,
+  MenuPaymentMode,
   ServiceDepartment,
   StaffRole,
 } from '@/types/booking';
 import { createMySqlConnection } from '@/lib/db';
 import { hasPermission } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
+import { addServiceChargeToBooking } from '@/app/api/bookings/[reference]/route';
 
 const VALID_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
 const VALID_DEPARTMENTS: ServiceDepartment[] = [
@@ -25,6 +27,9 @@ const serviceRequestsStore: HospitalityServiceRequest[] = [
     department: 'Kitchen',
     itemsSummary: '1x Abmato Smoky Jollof & Grilled Chicken Platter',
     estimatedTotalNGN: 12500,
+    paymentMode: 'BILL_TO_ROOM',
+    billedToGuestBill: true,
+    notifiedDepartments: ['Kitchen', 'Frontdesk'],
     notes: 'Extra plantain please',
     status: 'PREPARING',
     createdAt: '2026-12-12T08:15:00.000Z',
@@ -37,10 +42,63 @@ const serviceRequestsStore: HospitalityServiceRequest[] = [
     department: 'Bar',
     itemsSummary: '1x Signature Abmato Classic Chapman Pitcher',
     estimatedTotalNGN: 7500,
+    paymentMode: 'PAID_UPFRONT',
+    billedToGuestBill: false,
+    notifiedDepartments: ['Kitchen', 'Frontdesk'],
     status: 'RECEIVED',
     createdAt: '2026-12-12T08:30:00.000Z',
   },
 ];
+
+async function notifyKitchenAndFrontdeskInMySql(params: {
+  requestId: string;
+  location: LocationName;
+  roomOrApartment: string;
+  guestName: string;
+  department: ServiceDepartment;
+  itemsSummary: string;
+  estimatedTotalNGN: number;
+  paymentMode: MenuPaymentMode;
+  billedToGuestBill: boolean;
+  paymentReference?: string;
+}): Promise<void> {
+  const payLabel =
+    params.paymentMode === 'PAID_UPFRONT'
+      ? `PAID DURING REQUEST${
+          params.paymentReference ? ` (Ref: ${params.paymentReference})` : ''
+        } — Do NOT add to guest bill`
+      : params.estimatedTotalNGN > 0
+      ? `ADDED TO GUEST BILL (NGN ${params.estimatedTotalNGN.toLocaleString()})`
+      : 'COMPLIMENTARY';
+
+  const alertBody = `[KITCHEN & FRONTDESK ALERT • ${params.requestId}] ${params.department} request for ${params.guestName} (${params.roomOrApartment}) at ${params.location}: ${params.itemsSummary}. Billing: ${payLabel}.`;
+
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return;
+    try {
+      await conn.execute(
+        `INSERT INTO internal_messages (
+          id, sender_email, sender_name, sender_role, recipient_email, location, subject, body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          `ALERT-${params.requestId}`,
+          'system@abmatos.com',
+          'Guest Menu Dispatch (Kitchen & Frontdesk)',
+          'SYSTEM',
+          'ALL_STAFF',
+          params.location,
+          `Kitchen & Frontdesk Alert: ${params.department} — ${params.roomOrApartment}`,
+          alertBody,
+        ]
+      );
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    // Keep non-blocking
+  }
+}
 
 async function tryPersistNewServiceRequestToMySql(
   req: HospitalityServiceRequest
@@ -52,17 +110,22 @@ async function tryPersistNewServiceRequestToMySql(
     try {
       await conn.execute(
         `INSERT INTO service_requests (
-          request_id, location, room_or_apartment, guest_name, department,
-          items_summary, estimated_total_ngn, notes, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          request_id, location, room_or_apartment, booking_reference,
+          guest_name, department, items_summary, estimated_total_ngn,
+          payment_mode, billed_to_guest_bill, payment_reference, notes, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           req.requestId,
           req.location,
           req.roomOrApartment,
+          req.bookingReference ?? null,
           req.guestName,
           req.department,
           req.itemsSummary,
           req.estimatedTotalNGN,
+          req.paymentMode ?? 'BILL_TO_ROOM',
+          req.billedToGuestBill ? 1 : 0,
+          req.paymentReference ?? null,
           req.notes ?? null,
           req.status,
         ]
@@ -124,8 +187,10 @@ async function tryLoadServiceRequestsFromMySql(
         conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
       const [rows] = await conn.execute(
-        `SELECT request_id, location, room_or_apartment, guest_name, department,
-                items_summary, estimated_total_ngn, notes, status, created_at
+        `SELECT request_id, location, room_or_apartment, booking_reference,
+                guest_name, department, items_summary, estimated_total_ngn,
+                payment_mode, billed_to_guest_bill, payment_reference,
+                notes, status, created_at
          FROM service_requests
          ${whereClause}
          ORDER BY created_at DESC`,
@@ -134,21 +199,41 @@ async function tryLoadServiceRequestsFromMySql(
 
       if (!Array.isArray(rows) || rows.length === 0) return null;
 
-      return rows.map((row: Record<string, unknown>) => ({
-        requestId: String(row.request_id),
-        location: String(row.location) as LocationName,
-        roomOrApartment: String(row.room_or_apartment),
-        guestName: String(row.guest_name),
-        department: String(row.department) as ServiceDepartment,
-        itemsSummary: String(row.items_summary),
-        estimatedTotalNGN: Number(row.estimated_total_ngn),
-        notes: row.notes ? String(row.notes) : undefined,
-        status: String(row.status) as HospitalityServiceRequest['status'],
-        createdAt:
-          row.created_at instanceof Date
-            ? row.created_at.toISOString()
-            : String(row.created_at),
-      }));
+      return rows.map((row: Record<string, unknown>) => {
+        const paymentMode = (
+          row.payment_mode ? String(row.payment_mode) : 'BILL_TO_ROOM'
+        ) as MenuPaymentMode;
+        const billedToGuestBill =
+          row.billed_to_guest_bill !== undefined &&
+          row.billed_to_guest_bill !== null
+            ? Boolean(Number(row.billed_to_guest_bill))
+            : paymentMode !== 'PAID_UPFRONT';
+
+        return {
+          requestId: String(row.request_id),
+          location: String(row.location) as LocationName,
+          roomOrApartment: String(row.room_or_apartment),
+          bookingReference: row.booking_reference
+            ? String(row.booking_reference)
+            : undefined,
+          guestName: String(row.guest_name),
+          department: String(row.department) as ServiceDepartment,
+          itemsSummary: String(row.items_summary),
+          estimatedTotalNGN: Number(row.estimated_total_ngn),
+          paymentMode,
+          billedToGuestBill,
+          paymentReference: row.payment_reference
+            ? String(row.payment_reference)
+            : undefined,
+          notifiedDepartments: ['Kitchen', 'Frontdesk'],
+          notes: row.notes ? String(row.notes) : undefined,
+          status: String(row.status) as HospitalityServiceRequest['status'],
+          createdAt:
+            row.created_at instanceof Date
+              ? row.created_at.toISOString()
+              : String(row.created_at),
+        };
+      });
     } finally {
       await conn.end();
     }
@@ -198,10 +283,13 @@ export async function POST(request: NextRequest) {
     const body = (await request.json()) as {
       location?: LocationName;
       roomOrApartment?: string;
+      bookingReference?: string;
       guestName?: string;
       department?: ServiceDepartment;
       itemsSummary?: string;
       estimatedTotalNGN?: number;
+      paymentMode?: MenuPaymentMode;
+      paymentReference?: string;
       notes?: string;
     };
 
@@ -223,6 +311,7 @@ export async function POST(request: NextRequest) {
     }
 
     const roomOrApartment = body.roomOrApartment?.trim() ?? '';
+    const bookingReference = body.bookingReference?.trim().toUpperCase() || '';
     const guestName = body.guestName?.trim() ?? '';
     const itemsSummary = body.itemsSummary?.trim() ?? '';
 
@@ -236,23 +325,57 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const amountNGN = Math.max(
+      0,
+      Math.round(Number(body.estimatedTotalNGN ?? 0))
+    );
+    const paymentMode: MenuPaymentMode =
+      body.paymentMode === 'PAID_UPFRONT' ? 'PAID_UPFRONT' : 'BILL_TO_ROOM';
+    const billedToGuestBill = paymentMode === 'BILL_TO_ROOM' && amountNGN > 0;
+
     const created: HospitalityServiceRequest = {
       requestId: `SRV-2026-${Math.floor(1000 + Math.random() * 9000)}`,
       location,
       roomOrApartment,
+      bookingReference: bookingReference || undefined,
       guestName,
       department,
       itemsSummary,
-      estimatedTotalNGN: Math.max(
-        0,
-        Math.round(Number(body.estimatedTotalNGN ?? 0))
-      ),
+      estimatedTotalNGN: amountNGN,
+      paymentMode,
+      billedToGuestBill,
+      paymentReference: body.paymentReference?.trim() || undefined,
+      notifiedDepartments: ['Kitchen', 'Frontdesk'],
       notes: body.notes?.trim() || undefined,
       status: 'RECEIVED',
       createdAt: new Date().toISOString(),
     };
 
+    if (billedToGuestBill && bookingReference) {
+      await addServiceChargeToBooking(bookingReference, {
+        requestId: created.requestId,
+        department,
+        itemsSummary,
+        amountNGN,
+        paymentMode: 'BILL_TO_ROOM',
+        createdAt: created.createdAt,
+      });
+    }
+
     const persistedToDatabase = await tryPersistNewServiceRequestToMySql(created);
+    await notifyKitchenAndFrontdeskInMySql({
+      requestId: created.requestId,
+      location,
+      roomOrApartment,
+      guestName,
+      department,
+      itemsSummary,
+      estimatedTotalNGN: amountNGN,
+      paymentMode,
+      billedToGuestBill,
+      paymentReference: created.paymentReference,
+    });
+
     serviceRequestsStore.unshift(created);
 
     recordAuditLog({
@@ -261,13 +384,19 @@ export async function POST(request: NextRequest) {
       action: 'SERVICE_REQUEST_CREATED',
       entityType: 'BOOKING',
       entityId: created.requestId,
-      details: `${department} request at ${location} (${roomOrApartment}) for ${guestName}: ${itemsSummary}.`,
+      details: `${department} request at ${location} (${roomOrApartment}) for ${guestName}: ${itemsSummary} [NGN ${amountNGN}, ${
+        paymentMode === 'PAID_UPFRONT'
+          ? 'PAID_UPFRONT - Not added to bill'
+          : 'BILL_TO_ROOM - Added to guest bill'
+      }]. Notified Kitchen & Frontdesk.`,
     });
 
     return NextResponse.json(
       {
-        message: `${department} request submitted.`,
+        message: `${department} request submitted and sent to Kitchen & Frontdesk.`,
         persistedToDatabase,
+        notifiedDepartments: ['Kitchen', 'Frontdesk'],
+        billedToGuestBill,
         request: created,
       },
       { status: 201 }

@@ -9,7 +9,7 @@ export type LocationName = 'Abuja' | 'Lagos' | 'Ogbomoso';
 
 export type CurrencyCode = 'NGN' | 'USD' | 'EUR' | 'GBP';
 
-export type PaymentGateway = 'Paystack' | 'Flutterwave' | 'Stripe';
+export type PaymentGateway = 'Flutterwave';
 
 export type BookingStatus =
   | 'PENDING_PAYMENT'
@@ -18,6 +18,29 @@ export type BookingStatus =
   | 'COMPLETED';
 
 export type ServiceDepartment = 'Room Service' | 'Bar' | 'Kitchen';
+
+export type MenuPaymentMode = 'BILL_TO_ROOM' | 'PAID_UPFRONT';
+
+export interface MenuChartItem {
+  id: string;
+  department: ServiceDepartment;
+  name: string;
+  priceNGN: number;
+  description: string;
+  isAvailable: boolean;
+  location?: LocationName | 'ALL';
+  updatedAt: string;
+}
+
+export interface GuestBillCharge {
+  requestId: string;
+  department: ServiceDepartment;
+  itemsSummary: string;
+  amountNGN: number;
+  paymentMode: MenuPaymentMode;
+  paymentReference?: string;
+  createdAt: string;
+}
 
 export type StaffRole =
   | 'SUPER_ADMIN'
@@ -142,6 +165,8 @@ export interface BookingRecord {
   gateway: PaymentGateway;
   paymentReference: string;
   status: BookingStatus;
+  serviceCharges?: GuestBillCharge[];
+  serviceTotalNGN?: number;
   createdAt: string;
 }
 
@@ -149,10 +174,15 @@ export interface HospitalityServiceRequest {
   requestId: string;
   location: LocationName;
   roomOrApartment: string;
+  bookingReference?: string;
   guestName: string;
   department: ServiceDepartment;
   itemsSummary: string;
   estimatedTotalNGN: number;
+  paymentMode?: MenuPaymentMode;
+  billedToGuestBill?: boolean;
+  paymentReference?: string;
+  notifiedDepartments?: Array<'Kitchen' | 'Frontdesk'>;
   notes?: string;
   status: 'RECEIVED' | 'PREPARING' | 'DELIVERED';
   createdAt: string;

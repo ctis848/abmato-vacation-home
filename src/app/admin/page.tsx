@@ -26,6 +26,7 @@ import {
   HospitalityServiceRequest,
   InventoryItem,
   LocationName,
+  MenuChartItem,
   PaymentGateway,
   PropertyCategory,
   PropertyUnit,
@@ -40,7 +41,9 @@ type AdminPageId =
   | 'audit'
   | 'inventory'
   | 'bookings'
+  | 'payment-log'
   | 'service'
+  | 'menu-chart'
   | 'purchase'
   | 'staff'
   | 'messages'
@@ -56,6 +59,30 @@ type PurchaseSubTabId =
   | 'credit-notes';
 
 type ReservationLifecycleStatus = BookingStatus | 'CHECKED_IN';
+
+type PaymentLogSource =
+  | 'INITIAL_BOOKING'
+  | 'WALK_IN'
+  | 'VERIFY_CALLBACK'
+  | 'WEBHOOK';
+
+type PaymentLogStatus = 'SUCCESS' | 'FAILED' | 'PENDING';
+
+interface PaymentLogEntry {
+  id: string;
+  paymentReference: string;
+  bookingReference?: string | null;
+  source: PaymentLogSource;
+  gateway: 'Flutterwave';
+  channel?: string | null;
+  amountNGN: number;
+  currency: string;
+  status: PaymentLogStatus;
+  guestName?: string | null;
+  guestEmail?: string | null;
+  location?: string | null;
+  recordedAt: string;
+}
 
 type InventoryRowWithPrice = InventoryItem & {
   salesPriceNGN?: number;
@@ -180,9 +207,7 @@ interface PopupDragOffset {
 
 const GATEWAY_FILTERS: Array<'All' | PaymentGateway> = [
   'All',
-  'Paystack',
   'Flutterwave',
-  'Stripe',
 ];
 
 const LOCATION_FILTERS: Array<'All' | LocationName> = [
@@ -237,10 +262,22 @@ const ADMIN_PAGE_DEFINITIONS: Array<{
     permission: 'TAB_BOOKINGS' as RbacPermission,
   },
   {
+    id: 'payment-log',
+    title: 'Payment Log',
+    subtitle: 'Verify initial advance bookings, walk-in guest payments, callback checks, and webhooks across devices.',
+    permission: 'TAB_BOOKINGS' as RbacPermission,
+  },
+  {
     id: 'service',
     title: 'Room Service, Bar & Kitchen Queue',
     subtitle: 'Dispatch live guest orders and sync stock consumption on delivery.',
     permission: 'TAB_SERVICE' as RbacPermission,
+  },
+  {
+    id: 'menu-chart',
+    title: 'Menu Chart',
+    subtitle: 'Create, edit menu items and prices, toggle availability, and remove items without code.',
+    permission: 'TAB_MENU_CHART' as RbacPermission,
   },
   {
     id: 'purchase',
@@ -277,6 +314,21 @@ const BOOKING_STATUS_FILTERS: Array<'All' | ReservationLifecycleStatus> = [
   'CANCELLED',
 ];
 
+const PAYMENT_SOURCE_FILTERS: Array<'All' | PaymentLogSource> = [
+  'All',
+  'INITIAL_BOOKING',
+  'WALK_IN',
+  'VERIFY_CALLBACK',
+  'WEBHOOK',
+];
+
+const PAYMENT_STATUS_FILTERS: Array<'All' | PaymentLogStatus> = [
+  'All',
+  'SUCCESS',
+  'PENDING',
+  'FAILED',
+];
+
 const DEPARTMENT_FILTERS: Array<'All' | ServiceDepartment> = [
   'All',
   'Room Service',
@@ -302,6 +354,10 @@ const STAFF_ROLES: StaffRole[] = [
 
 const PERMISSION_MATRIX_STORAGE_KEY = 'abmato_role_permissions_matrix';
 const SCHEDULED_RATES_STORAGE_KEY = 'abmato_scheduled_room_rates_v1';
+
+function normalizeToken(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
 
 function readStoredRoleMatrix(): Record<StaffRole, RbacPermission[]> {
   const base = getRolePermissionsMatrix();
@@ -374,6 +430,13 @@ export default function AdminBookingsPage() {
   const [currency, setCurrency] = useState<CurrencyCode>('NGN');
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
+  const [paymentLogs, setPaymentLogs] = useState<PaymentLogEntry[]>([]);
+  const [paymentSourceFilter, setPaymentSourceFilter] = useState<
+    'All' | PaymentLogSource
+  >('All');
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState<
+    'All' | PaymentLogStatus
+  >('All');
   const [bookingStatusFilter, setBookingStatusFilter] = useState<
     'All' | ReservationLifecycleStatus
   >('All');
@@ -401,6 +464,18 @@ export default function AdminBookingsPage() {
   const [trafficMode, setTrafficMode] = useState<'NORMAL' | 'HIGH_VOLUME' | 'HOLD'>(
     'NORMAL'
   );
+
+  // Menu Chart State
+  const [menuChartItems, setMenuChartItems] = useState<MenuChartItem[]>([]);
+  const [menuName, setMenuName] = useState<string>('');
+  const [menuDepartment, setMenuDepartment] =
+    useState<ServiceDepartment>('Kitchen');
+  const [menuPriceNGN, setMenuPriceNGN] = useState<string>('10000');
+  const [menuDescription, setMenuDescription] = useState<string>('');
+  const [menuAvailable, setMenuAvailable] = useState<boolean>(true);
+  const [editingMenuId, setEditingMenuId] = useState<string | null>(null);
+  const [menuNotice, setMenuNotice] = useState<string | null>(null);
+
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -533,7 +608,7 @@ export default function AdminBookingsPage() {
 
     return () => window.clearTimeout(timer);
   }, []);
-  
+
   const [scheduleRateNGN, setScheduleRateNGN] = useState<string>('65000');
   const [scheduleLabel, setScheduleLabel] = useState<string>(
     'Scheduled Rate'
@@ -649,6 +724,10 @@ export default function AdminBookingsPage() {
     hasNamedPermission('EDIT_UNIT_PRICE');
   const canEditDiscount = hasNamedPermission('EDIT_DISCOUNT');
   const canManageInventory = hasNamedPermission('MANAGE_INVENTORY');
+  const canManageMenuChart =
+    activeStaff?.role === 'SUPER_ADMIN' ||
+    hasNamedPermission('MANAGE_MENU_CHART') ||
+    hasNamedPermission('TAB_MENU_CHART');
 
   const isPagePermitted = useCallback(
     (pageId: AdminPageId): boolean => {
@@ -670,9 +749,15 @@ export default function AdminBookingsPage() {
         case 'inventory':
           return grantedForRole.includes('MANAGE_INVENTORY');
         case 'bookings':
+        case 'payment-log':
           return grantedForRole.includes('VIEW_BOOKINGS');
         case 'service':
           return grantedForRole.includes('MANAGE_SERVICE_REQUESTS');
+        case 'menu-chart':
+          return (
+            grantedForRole.includes('TAB_MENU_CHART') ||
+            grantedForRole.includes('MANAGE_MENU_CHART')
+          );
         case 'purchase':
           return grantedForRole.includes('MANAGE_PURCHASE');
         case 'staff':
@@ -850,6 +935,19 @@ export default function AdminBookingsPage() {
     }
   }, []);
 
+  const loadPaymentLogs = useCallback(async () => {
+    try {
+      const res = await fetch('/api/payments/log', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.logs)) {
+        setPaymentLogs(data.logs as PaymentLogEntry[]);
+      }
+    } catch {
+      // Keep current payment logs on network error
+    }
+  }, []);
+
   const loadUnits = useCallback(async () => {
     try {
       const res = await fetch('/api/properties', { cache: 'no-store' });
@@ -875,6 +973,21 @@ export default function AdminBookingsPage() {
       }
     } catch {
       // Keep current list on network error
+    }
+  }, []);
+
+  const loadMenuChart = useCallback(async () => {
+    try {
+      const res = await fetch('/api/menu-chart?includeUnavailable=true', {
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.items)) {
+        setMenuChartItems(data.items as MenuChartItem[]);
+      }
+    } catch {
+      // Keep current menu chart list
     }
   }, []);
 
@@ -1014,32 +1127,178 @@ export default function AdminBookingsPage() {
     }
   }, []);
 
+  const refreshAllAdminData = useCallback(() => {
+    void loadBookings();
+    void loadPaymentLogs();
+    void loadUnits();
+    void loadServiceRequests();
+    void loadMenuChart();
+    void loadInternalMessages();
+    void loadStaffInventoryAndLogs();
+    void loadPurchaseData();
+    void loadPermissionsMatrix();
+    void loadCurrencies();
+  }, [
+    loadBookings,
+    loadPaymentLogs,
+    loadUnits,
+    loadServiceRequests,
+    loadMenuChart,
+    loadInternalMessages,
+    loadStaffInventoryAndLogs,
+    loadPurchaseData,
+    loadPermissionsMatrix,
+    loadCurrencies,
+  ]);
+
   useEffect(() => {
     if (!activeStaff) return;
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
-      void loadBookings();
-      void loadUnits();
-      void loadServiceRequests();
-      void loadInternalMessages();
-      void loadStaffInventoryAndLogs();
-      void loadPurchaseData();
-      void loadPermissionsMatrix();
-      void loadCurrencies();
+      refreshAllAdminData();
     });
 
     const pollId = window.setInterval(() => {
       if (!active) return;
       void loadInternalMessages();
+      void loadPaymentLogs();
     }, 4000);
 
     return () => {
       active = false;
       window.clearInterval(pollId);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeStaff]);
+  }, [activeStaff, refreshAllAdminData, loadInternalMessages, loadPaymentLogs]);
+
+  const handleSaveMenuItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMenuNotice(null);
+    if (!canManageMenuChart) {
+      setMenuNotice(
+        'Permission required: Ask Super Admin to grant TAB_MENU_CHART or MANAGE_MENU_CHART.'
+      );
+      return;
+    }
+
+    const cleanName = menuName.trim();
+    const parsedPrice = Math.max(0, Math.round(Number(menuPriceNGN) || 0));
+    if (!cleanName) {
+      setMenuNotice('Enter a menu name.');
+      return;
+    }
+
+    const method = editingMenuId ? 'PATCH' : 'POST';
+    const payload = {
+      ...(editingMenuId ? { id: editingMenuId } : {}),
+      name: cleanName,
+      department: menuDepartment,
+      priceNGN: parsedPrice,
+      description: menuDescription.trim(),
+      isAvailable: menuAvailable,
+      actorEmail: activeStaff?.email,
+      actorRole: activeStaff?.role,
+    };
+
+    try {
+      const res = await fetch('/api/menu-chart', {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMenuNotice(data.error || 'Could not save menu item.');
+        return;
+      }
+
+      setEditingMenuId(null);
+      setMenuName('');
+      setMenuPriceNGN('10000');
+      setMenuDescription('');
+      setMenuAvailable(true);
+      await loadMenuChart();
+      setMenuNotice(
+        editingMenuId
+          ? `Updated "${cleanName}" (Price: NGN ${parsedPrice.toLocaleString()}).`
+          : `Created "${cleanName}" (Price: NGN ${parsedPrice.toLocaleString()}).`
+      );
+    } catch {
+      setMenuNotice('Network error saving menu item.');
+    }
+  };
+
+  const handleStartEditMenuItem = (item: MenuChartItem) => {
+    setEditingMenuId(item.id);
+    setMenuName(item.name);
+    setMenuDepartment(item.department);
+    setMenuPriceNGN(String(item.priceNGN));
+    setMenuDescription(item.description);
+    setMenuAvailable(item.isAvailable);
+    setMenuNotice(
+      `Editing "${item.name}" — update name, department, price, or availability and click Save Edit.`
+    );
+  };
+
+  const handleToggleMenuAvailability = async (item: MenuChartItem) => {
+    setMenuNotice(null);
+    if (!canManageMenuChart) {
+      setMenuNotice('Permission required: Ask Super Admin for Menu Chart access.');
+      return;
+    }
+
+    try {
+      const res = await fetch('/api/menu-chart', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: item.id,
+          isAvailable: !item.isAvailable,
+          actorEmail: activeStaff?.email,
+          actorRole: activeStaff?.role,
+        }),
+      });
+      if (res.ok) {
+        await loadMenuChart();
+        setMenuNotice(
+          `${item.name} is now ${!item.isAvailable ? 'AVAILABLE' : 'HIDDEN'} on the guest Menu Chart.`
+        );
+      }
+    } catch {
+      setMenuNotice('Network error updating menu availability.');
+    }
+  };
+
+  const handleDeleteMenuItem = async (id: string) => {
+    setMenuNotice(null);
+    if (!canManageMenuChart) {
+      setMenuNotice('Permission required: Ask Super Admin for Menu Chart access.');
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/menu-chart?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id,
+          actorEmail: activeStaff?.email,
+          actorRole: activeStaff?.role,
+        }),
+      });
+      if (res.ok) {
+        if (editingMenuId === id) {
+          setEditingMenuId(null);
+          setMenuName('');
+          setMenuDescription('');
+        }
+        await loadMenuChart();
+        setMenuNotice('Menu item deleted.');
+      }
+    } catch {
+      setMenuNotice('Network error deleting menu item.');
+    }
+  };
 
   const lowStockAlerts = useMemo(() => {
     return inventoryItems.filter((item) => {
@@ -1120,22 +1379,71 @@ export default function AdminBookingsPage() {
     });
   }, [allowedBranchLocations, bookings, purchaseInvoices, supplierPayments]);
 
-  const folioServiceRequests = useMemo(() => {
-    if (!selectedBooking) return [];
-    const guestLower = selectedBooking.guest.fullName.trim().toLowerCase();
-    const unitLower = selectedBooking.unit.name.trim().toLowerCase();
-    const codeLower = selectedBooking.unit.unitCode.trim().toLowerCase();
+  const {
+    folioServiceRequests,
+    folioBilledRequests,
+    folioPaidUpfrontRequests,
+  } = useMemo(() => {
+    if (!selectedBooking) {
+      return {
+        folioServiceRequests: [] as HospitalityServiceRequest[],
+        folioBilledRequests: [] as HospitalityServiceRequest[],
+        folioPaidUpfrontRequests: [] as HospitalityServiceRequest[],
+      };
+    }
 
-    return serviceRequests.filter((req) => {
+    const guestLower = selectedBooking.guest.fullName.trim().toLowerCase();
+    const guestFirst = guestLower.split(/\s+/)[0] ?? '';
+    const unitLower = selectedBooking.unit.name.trim().toLowerCase();
+    const unitNorm = normalizeToken(unitLower);
+    const codeNorm = normalizeToken(selectedBooking.unit.unitCode);
+    const roomNumMatch = selectedBooking.unit.name.match(/(\d+)\s*$/);
+    const roomNum = roomNumMatch ? roomNumMatch[1] : '';
+    const refUpper = selectedBooking.bookingReference.trim().toUpperCase();
+
+    const matched = serviceRequests.filter((req) => {
+      if (
+        req.bookingReference &&
+        req.bookingReference.trim().toUpperCase() === refUpper
+      ) {
+        return true;
+      }
       if (req.location !== selectedBooking.unit.location) return false;
+
       const reqGuest = req.guestName.trim().toLowerCase();
       const reqRoom = req.roomOrApartment.trim().toLowerCase();
-      return (
-        (guestLower.length > 0 && reqGuest === guestLower) ||
-        (unitLower.length > 0 && reqRoom.includes(unitLower)) ||
-        (codeLower.length > 0 && reqRoom.includes(codeLower))
-      );
+      const reqRoomNorm = normalizeToken(reqRoom);
+
+      const matchesExactGuest = guestLower.length > 0 && reqGuest === guestLower;
+      const matchesFirstNameSameRoom =
+        guestFirst.length > 2 &&
+        reqGuest === guestFirst &&
+        ((roomNum.length > 0 && reqRoomNorm.includes(roomNum)) ||
+          (codeNorm.length > 0 && reqRoomNorm.includes(codeNorm)));
+
+      const matchesRoomToken =
+        (unitNorm.length > 0 &&
+          (reqRoomNorm.includes(unitNorm) || unitNorm.includes(reqRoomNorm))) ||
+        (codeNorm.length > 0 && reqRoomNorm.includes(codeNorm)) ||
+        (roomNum.length > 0 && reqRoomNorm === roomNum);
+
+      return matchesExactGuest || matchesFirstNameSameRoom || matchesRoomToken;
     });
+
+    const billed = matched.filter(
+      (req) =>
+        req.paymentMode !== 'PAID_UPFRONT' && req.billedToGuestBill !== false
+    );
+    const paidUpfront = matched.filter(
+      (req) =>
+        req.paymentMode === 'PAID_UPFRONT' || req.billedToGuestBill === false
+    );
+
+    return {
+      folioServiceRequests: matched,
+      folioBilledRequests: billed,
+      folioPaidUpfrontRequests: paidUpfront,
+    };
   }, [selectedBooking, serviceRequests]);
 
   const folioDeptTotalsNGN = useMemo(() => {
@@ -1144,23 +1452,30 @@ export default function AdminBookingsPage() {
       Bar: 0,
       Kitchen: 0,
     };
-    for (const srv of folioServiceRequests) {
+    for (const srv of folioBilledRequests) {
       totals[srv.department] =
         (totals[srv.department] || 0) + (srv.estimatedTotalNGN || 0);
     }
     return totals;
-  }, [folioServiceRequests]);
+  }, [folioBilledRequests]);
 
   const openFolioTicketsCount = useMemo(() => {
     return folioServiceRequests.filter((r) => r.status !== 'DELIVERED').length;
   }, [folioServiceRequests]);
 
   const folioServiceTotalNGN = useMemo(() => {
-    return folioServiceRequests.reduce(
+    return folioBilledRequests.reduce(
       (sum, r) => sum + (r.estimatedTotalNGN || 0),
       0
     );
-  }, [folioServiceRequests]);
+  }, [folioBilledRequests]);
+
+  const folioPaidUpfrontTotalNGN = useMemo(() => {
+    return folioPaidUpfrontRequests.reduce(
+      (sum, r) => sum + (r.estimatedTotalNGN || 0),
+      0
+    );
+  }, [folioPaidUpfrontRequests]);
 
   const handleCopyFolioSummary = async () => {
     if (!selectedBooking) return;
@@ -1172,6 +1487,7 @@ export default function AdminBookingsPage() {
       `Stay: ${selectedBooking.quote.checkIn} to ${selectedBooking.quote.checkOut} (${selectedBooking.quote.nights}n, ${selectedBooking.quote.guests} guests)`,
       `Accommodation Paid (${selectedBooking.gateway}): ${formatMoneyFromNGN(selectedBooking.quote.totalAmountNGN, currency)}`,
       `Department Service (${billServiceToStay ? 'Billed' : 'Complimentary'}): ${formatMoneyFromNGN(effectiveServiceNGN, currency)}`,
+      `Paid Upfront Menu Orders (Not Re-Billed): ${formatMoneyFromNGN(folioPaidUpfrontTotalNGN, currency)}`,
     ].join('\n');
 
     try {
@@ -1249,6 +1565,42 @@ export default function AdminBookingsPage() {
       return true;
     });
   }, [auditLogs, effectiveLocationFilter, activeStaff, auditActionFilter, searchTerm]);
+
+  const filteredPaymentLogs = useMemo(() => {
+    return paymentLogs.filter((entry) => {
+      if (
+        effectiveLocationFilter !== 'All' &&
+        entry.location &&
+        entry.location.toLowerCase() !== effectiveLocationFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      if (
+        paymentSourceFilter !== 'All' &&
+        entry.source !== paymentSourceFilter
+      ) {
+        return false;
+      }
+      if (
+        paymentStatusFilter !== 'All' &&
+        entry.status !== paymentStatusFilter
+      ) {
+        return false;
+      }
+      if (searchTerm.trim()) {
+        const q = searchTerm.trim().toLowerCase();
+        const hay = `${entry.paymentReference} ${entry.bookingReference ?? ''} ${entry.guestName ?? ''} ${entry.guestEmail ?? ''} ${entry.location ?? ''} ${entry.channel ?? ''} ${entry.source} ${entry.status}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    paymentLogs,
+    effectiveLocationFilter,
+    paymentSourceFilter,
+    paymentStatusFilter,
+    searchTerm,
+  ]);
 
   const handleSendInternalMessage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3353,7 +3705,9 @@ export default function AdminBookingsPage() {
       audit: `${filteredAuditLogs.length}`,
       inventory: `${filteredInventory.length} Items`,
       bookings: `${filteredBookings.length}`,
+      'payment-log': `${filteredPaymentLogs.length}`,
       service: `${filteredServiceRequests.length}`,
+      'menu-chart': `${menuChartItems.length} Menus`,
       purchase: `${filteredPurchaseOrders.length} POs`,
       staff: `${staffUsers.length}`,
       messages: `${filteredInternalMessages.length}`,
@@ -3375,7 +3729,9 @@ export default function AdminBookingsPage() {
     filteredAuditLogs.length,
     filteredInventory.length,
     filteredBookings.length,
+    filteredPaymentLogs.length,
     filteredServiceRequests.length,
+    menuChartItems.length,
     filteredPurchaseOrders.length,
     staffUsers.length,
     filteredInternalMessages.length,
@@ -3649,8 +4005,10 @@ export default function AdminBookingsPage() {
                 type="button"
                 onClick={() => {
                   void loadBookings();
+                  void loadPaymentLogs();
                   void loadUnits();
                   void loadServiceRequests();
+                  void loadMenuChart();
                   void loadInternalMessages();
                   void loadStaffInventoryAndLogs();
                   void loadPurchaseData();
@@ -3714,8 +4072,8 @@ export default function AdminBookingsPage() {
                 {formatMoneyFromNGN(netOperatingNGN, currency)}
               </p>
               <p className="text-xs text-stone-500 mt-1">
-                {staffUsers.length} staff &bull; {filteredAuditLogs.length} audit
-                logs
+                {filteredPaymentLogs.length} payment logs &bull;{' '}
+                {filteredAuditLogs.length} audit logs
               </p>
             </div>
           </div>
@@ -4967,6 +5325,145 @@ export default function AdminBookingsPage() {
             </section>
           )}
 
+          {/* Page 5B: Payment Log */}
+          {effectivePage === 'payment-log' &&
+            isPagePermitted('payment-log') && (
+              <section className="space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-serif text-xl font-bold text-stone-900">
+                      Flutterwave Payment Log ({filteredPaymentLogs.length})
+                    </h2>
+                    <p className="text-xs text-stone-500">
+                      Confirms payments across initial advance bookings, walk-in
+                      guest bookings, callback verifications, and webhooks.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {PAYMENT_SOURCE_FILTERS.map((src) => {
+                      const active = paymentSourceFilter === src;
+                      return (
+                        <button
+                          key={src}
+                          type="button"
+                          onClick={() => setPaymentSourceFilter(src)}
+                          className={`px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${
+                            active
+                              ? 'bg-[#19191a] text-white'
+                              : 'bg-white text-stone-700 border border-stone-200 hover:border-[#dfa974]'
+                          }`}
+                        >
+                          {src === 'All' ? 'All Sources' : src}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {PAYMENT_STATUS_FILTERS.map((st) => {
+                    const active = paymentStatusFilter === st;
+                    return (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setPaymentStatusFilter(st)}
+                        className={`px-3 py-1 rounded-full text-xs font-semibold transition cursor-pointer ${
+                          active
+                            ? 'bg-[#dfa974] text-white'
+                            : 'bg-white text-stone-700 border border-stone-200 hover:border-[#dfa974]'
+                        }`}
+                      >
+                        {st === 'All' ? 'All Statuses' : st}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="bg-white border border-stone-200 rounded-xl overflow-hidden shadow-xs">
+                  {filteredPaymentLogs.length === 0 ? (
+                    <div className="p-10 text-center text-sm text-stone-500">
+                      No Flutterwave payment log entries match the active
+                      filters.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-sm">
+                        <thead>
+                          <tr className="bg-[#19191a] text-stone-200 text-xs uppercase tracking-wider">
+                            <th className="py-3.5 px-4">Time</th>
+                            <th className="py-3.5 px-4">Booking / Tx Ref</th>
+                            <th className="py-3.5 px-4">Source</th>
+                            <th className="py-3.5 px-4">Guest &amp; Location</th>
+                            <th className="py-3.5 px-4">Amount ({currency})</th>
+                            <th className="py-3.5 px-4">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-stone-100">
+                          {filteredPaymentLogs.map((entry) => (
+                            <tr key={entry.id} className="hover:bg-stone-50">
+                              <td className="py-3 px-4 font-mono text-xs text-stone-500 whitespace-nowrap">
+                                {entry.recordedAt.replace('T', ' ').slice(0, 19)}
+                              </td>
+                              <td className="py-3 px-4 text-xs">
+                                <p className="font-mono font-bold text-stone-900">
+                                  {entry.bookingReference ||
+                                    entry.paymentReference}
+                                </p>
+                                {entry.bookingReference && (
+                                  <p className="font-mono text-[11px] text-stone-500">
+                                    Tx: {entry.paymentReference}
+                                  </p>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 text-xs">
+                                <span className="inline-block font-semibold px-2.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200">
+                                  {entry.source}
+                                </span>
+                                {entry.channel && (
+                                  <p className="text-[11px] text-stone-500 mt-0.5">
+                                    {entry.channel}
+                                  </p>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 text-xs">
+                                <p className="font-semibold text-stone-900">
+                                  {entry.guestName || 'Guest'}
+                                </p>
+                                <p className="text-stone-500">
+                                  {entry.guestEmail || '—'}
+                                  {entry.location
+                                    ? ` • ${entry.location}`
+                                    : ''}
+                                </p>
+                              </td>
+                              <td className="py-3 px-4 font-bold text-[#dfa974] whitespace-nowrap">
+                                {formatMoneyFromNGN(entry.amountNGN, currency)}
+                              </td>
+                              <td className="py-3 px-4">
+                                <span
+                                  className={`inline-block text-[11px] font-bold px-2.5 py-0.5 rounded ${
+                                    entry.status === 'SUCCESS'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : entry.status === 'PENDING'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-rose-100 text-rose-800'
+                                  }`}
+                                >
+                                  {entry.status}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
           {/* Page 6: Live Room Service, Bar & Kitchen Queue */}
           {effectivePage === 'service' && isPagePermitted('service') && (
             <section className="space-y-4">
@@ -5101,6 +5598,175 @@ export default function AdminBookingsPage() {
                     </table>
                   </div>
                 )}
+              </div>
+            </section>
+          )}
+
+          {/* Page 6B: Menu Chart Management */}
+          {effectivePage === 'menu-chart' && isPagePermitted('menu-chart') && (
+            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-5 shadow-xs">
+              <div>
+                <h2 className="font-serif text-xl font-bold text-stone-900">
+                  Menu Chart Management ({menuChartItems.length} Items)
+                </h2>
+                <p className="text-xs text-stone-500">
+                  Create, edit menu items and prices, toggle availability, or
+                  remove items without code.
+                </p>
+              </div>
+
+              <form
+                onSubmit={handleSaveMenuItem}
+                className="bg-[#f9f8f6] border border-stone-200 rounded-lg p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end"
+              >
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Department
+                  </label>
+                  <select
+                    value={menuDepartment}
+                    onChange={(e) =>
+                      setMenuDepartment(e.target.value as ServiceDepartment)
+                    }
+                    className="w-full border border-stone-300 bg-white rounded px-2.5 py-2 text-sm"
+                  >
+                    <option value="Kitchen">Kitchen</option>
+                    <option value="Bar">Bar</option>
+                    <option value="Room Service">Room Service</option>
+                  </select>
+                </div>
+
+                <div className="lg:col-span-2">
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Menu Item Name
+                  </label>
+                  <input
+                    type="text"
+                    value={menuName}
+                    onChange={(e) => setMenuName(e.target.value)}
+                    placeholder="e.g. Grilled Croaker & Yam"
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Price (NGN)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={menuPriceNGN}
+                    onChange={(e) => setMenuPriceNGN(e.target.value)}
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Description
+                  </label>
+                  <input
+                    type="text"
+                    value={menuDescription}
+                    onChange={(e) => setMenuDescription(e.target.value)}
+                    placeholder="Short description"
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={!canManageMenuChart}
+                    className="bg-[#dfa974] hover:bg-[#c9925c] disabled:bg-stone-300 text-white text-xs font-semibold uppercase tracking-wider px-4 py-2.5 rounded transition cursor-pointer"
+                  >
+                    {editingMenuId ? 'Save Edit' : 'Add Menu'}
+                  </button>
+                  {editingMenuId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingMenuId(null);
+                        setMenuName('');
+                        setMenuDescription('');
+                      }}
+                      className="border border-stone-300 bg-white text-stone-700 text-xs font-semibold px-3 py-2.5 rounded cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              {menuNotice && (
+                <p className="text-xs font-medium text-stone-800 bg-amber-50/70 border border-amber-200 rounded-lg p-2.5">
+                  {menuNotice}
+                </p>
+              )}
+
+              <div className="overflow-x-auto border border-stone-200 rounded-lg">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead>
+                    <tr className="bg-stone-100 text-stone-700 text-xs uppercase tracking-wider">
+                      <th className="py-3 px-4">Department</th>
+                      <th className="py-3 px-4">Menu Item</th>
+                      <th className="py-3 px-4">Price ({currency})</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {menuChartItems.map((item) => (
+                      <tr key={item.id} className="hover:bg-stone-50">
+                        <td className="py-2.5 px-4 text-xs font-semibold">
+                          {item.department}
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <p className="font-semibold text-stone-900">
+                            {item.name}
+                          </p>
+                          {item.description && (
+                            <p className="text-xs text-stone-500">
+                              {item.description}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 font-bold text-[#dfa974]">
+                          {formatMoneyFromNGN(item.priceNGN, currency)}
+                        </td>
+                        <td className="py-2.5 px-4 text-xs font-bold">
+                          {item.isAvailable ? 'AVAILABLE' : 'HIDDEN'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-2">
+                          <button
+                            type="button"
+                            onClick={() => handleStartEditMenuItem(item)}
+                            className="text-xs font-semibold text-stone-800 hover:underline cursor-pointer"
+                          >
+                            Edit / Price
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleMenuAvailability(item)}
+                            className="text-xs font-semibold text-amber-700 hover:underline cursor-pointer"
+                          >
+                            {item.isAvailable ? 'Hide' : 'Show'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteMenuItem(item.id)}
+                            className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </section>
           )}
@@ -5601,7 +6267,7 @@ export default function AdminBookingsPage() {
                           type="number"
                           value={lineUnitPriceNGN}
                           onChange={(e) => setLineUnitPriceNGN(e.target.value)}
-                          className="w-full border border-stone-300 bg-white rounded px-2 py-2 text-sm"
+                          className="w-full border border-stone-300 bg-white rounded px-2.5 py-2 text-sm"
                         />
                       </div>
                       <button
@@ -6598,7 +7264,7 @@ export default function AdminBookingsPage() {
                     <p className="text-xs text-stone-500">
                       Select which sidebar pages show up for each role and
                       configure action permissions including EDIT_UNIT_PRICE,
-                      EDIT_ROOM_PRICE, and EDIT_DISCOUNT.
+                      EDIT_ROOM_PRICE, EDIT_DISCOUNT, and MANAGE_MENU_CHART.
                     </p>
                   </div>
 
@@ -6840,47 +7506,66 @@ export default function AdminBookingsPage() {
                   </p>
                 ) : (
                   <div className="divide-y divide-stone-100 text-xs">
-                    {folioServiceRequests.map((srv) => (
-                      <div
-                        key={srv.requestId}
-                        className="py-2 flex flex-wrap items-center justify-between gap-2"
-                      >
-                        <div>
-                          <span className="font-mono font-bold">
-                            {srv.requestId}
-                          </span>{' '}
-                          &bull; <strong>{srv.department}</strong>:{' '}
-                          {srv.itemsSummary}
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-[#dfa974]">
-                            {!billServiceToStay || srv.estimatedTotalNGN === 0
-                              ? 'Complimentary'
-                              : formatMoneyFromNGN(
-                                  srv.estimatedTotalNGN,
-                                  currency
-                                )}
-                          </span>
-                          <span className="font-semibold text-stone-700">
-                            [{srv.status}]
-                          </span>
-                          {srv.status !== 'DELIVERED' && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleServiceStatusChange(
-                                  srv.requestId,
-                                  'DELIVERED'
-                                )
-                              }
-                              className="text-emerald-700 hover:underline font-semibold cursor-pointer"
+                    {folioServiceRequests.map((srv) => {
+                      const isPaidUpfront =
+                        srv.paymentMode === 'PAID_UPFRONT' ||
+                        srv.billedToGuestBill === false;
+                      return (
+                        <div
+                          key={srv.requestId}
+                          className="py-2 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div>
+                            <span className="font-mono font-bold">
+                              {srv.requestId}
+                            </span>{' '}
+                            &bull; <strong>{srv.department}</strong>:{' '}
+                            {srv.itemsSummary}{' '}
+                            <span className="text-stone-500">
+                              ({srv.roomOrApartment})
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded ${
+                                isPaidUpfront
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-amber-100 text-amber-900'
+                              }`}
                             >
-                              Deliver
-                            </button>
-                          )}
+                              {isPaidUpfront
+                                ? 'PAID UPFRONT'
+                                : 'ON GUEST BILL'}
+                            </span>
+                            <span className="font-bold text-[#dfa974]">
+                              {srv.estimatedTotalNGN === 0
+                                ? 'Complimentary'
+                                : formatMoneyFromNGN(
+                                    srv.estimatedTotalNGN,
+                                    currency
+                                  )}
+                            </span>
+                            <span className="font-semibold text-stone-700">
+                              [{srv.status}]
+                            </span>
+                            {srv.status !== 'DELIVERED' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleServiceStatusChange(
+                                    srv.requestId,
+                                    'DELIVERED'
+                                  )
+                                }
+                                className="text-emerald-700 hover:underline font-semibold cursor-pointer"
+                              >
+                                Deliver
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -6904,6 +7589,12 @@ export default function AdminBookingsPage() {
                     {billServiceToStay
                       ? formatMoneyFromNGN(folioServiceTotalNGN, currency)
                       : formatMoneyFromNGN(0, currency)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-xs text-emerald-700">
+                  <span>Paid Upfront Menu Orders (Not Re-Billed):</span>
+                  <span>
+                    {formatMoneyFromNGN(folioPaidUpfrontTotalNGN, currency)}
                   </span>
                 </div>
                 <div className="flex justify-between items-baseline pt-1">
