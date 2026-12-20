@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 
 interface BookingLedgerRow {
@@ -171,6 +172,20 @@ export default function FinanceReconciliationDashboard() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/admin"
+            className="rounded-md border px-3 py-2 text-sm font-medium hover:bg-neutral-50"
+          >
+            Admin Login
+          </Link>
+
+          <Link
+            href="/"
+            className="rounded-md border px-3 py-2 text-sm font-medium hover:bg-neutral-50"
+          >
+            Home
+          </Link>
+
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}

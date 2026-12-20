@@ -26,6 +26,22 @@ export default function Navbar({
 }: NavbarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  const handleHomeClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (typeof window !== 'undefined' && window.location.pathname === '/') {
+      e.preventDefault();
+      if (window.location.hash) {
+        window.history.replaceState(null, '', '/');
+      }
+      const topEl = document.getElementById('top');
+      if (topEl) {
+        topEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    }
+    setMobileMenuOpen(false);
+  };
+
   return (
     <header className="sticky top-0 z-40 w-full bg-white/95 backdrop-blur border-b border-stone-200 shadow-xs">
       {/* Top utility bar */}
@@ -69,7 +85,7 @@ export default function Navbar({
 
       {/* Main navigation bar */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
-        <Link href="/" className="flex items-center gap-2.5 group">
+        <Link href="/" onClick={handleHomeClick} className="flex items-center gap-2.5 group">
           <span className="font-serif text-2xl font-bold tracking-tight text-stone-900">
             Abmato<span className="text-[#dfa974]">.</span>
           </span>
@@ -79,7 +95,7 @@ export default function Navbar({
         </Link>
 
         <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-stone-700">
-          <Link href="/" className="hover:text-[#dfa974] transition">
+          <Link href="/" onClick={handleHomeClick} className="hover:text-[#dfa974] transition">
             Home
           </Link>
           <Link href="/#rooms" className="hover:text-[#dfa974] transition">
@@ -147,7 +163,7 @@ export default function Navbar({
         <div className="md:hidden bg-white border-t border-stone-200 px-4 py-4 space-y-3 text-sm font-medium text-stone-800">
           <Link
             href="/"
-            onClick={() => setMobileMenuOpen(false)}
+            onClick={handleHomeClick}
             className="block py-1 hover:text-[#dfa974]"
           >
             Home
