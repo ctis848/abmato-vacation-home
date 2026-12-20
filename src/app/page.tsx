@@ -24,8 +24,11 @@ import {
   ServiceDepartment,
 } from '@/types/booking';
 
-const CATEGORIES: Array<'All' | PropertyCategory> = [
+type CategoryFilter = 'All' | PropertyCategory | 'Single Room';
+
+const CATEGORIES: CategoryFilter[] = [
   'All',
+  'Single Room',
   'Hotel Suite',
   'Vacation Villa',
   'Penthouse Apartment',
@@ -48,6 +51,8 @@ const BLOCKING_BOOKING_STATUSES = new Set([
   'PENDING_HOLD',
 ]);
 
+const SINGLE_ROOM_CODES = new Set(['ABM-OGB-03', 'ABM-OGB-07', 'ABM-OGB-08']);
+
 interface PendingCheckoutMeta {
   unitId?: string;
   checkIn?: string;
@@ -60,6 +65,15 @@ function offsetDateIso(daysFromNow: number): string {
   const d = new Date();
   d.setDate(d.getDate() + daysFromNow);
   return d.toISOString().slice(0, 10);
+}
+
+function parseDayUtc(dateStr: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr.trim());
+  if (match) {
+    return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  }
+  const parsed = new Date(dateStr).getTime();
+  return Number.isNaN(parsed) ? Number.NaN : parsed;
 }
 
 function extractBlockedBounds(range: BlockedDateRange): {
@@ -88,10 +102,10 @@ function rangesOverlap(
   bStartStr: string,
   bEndStr: string
 ): boolean {
-  const aStart = new Date(aStartStr).getTime();
-  const aEnd = new Date(aEndStr).getTime();
-  const bStart = new Date(bStartStr).getTime();
-  const bEnd = new Date(bEndStr).getTime();
+  const aStart = parseDayUtc(aStartStr);
+  const aEnd = parseDayUtc(aEndStr);
+  const bStart = parseDayUtc(bStartStr);
+  const bEnd = parseDayUtc(bEndStr);
   if (
     Number.isNaN(aStart) ||
     Number.isNaN(aEnd) ||
@@ -123,8 +137,8 @@ function findBlockingBooking(
   bookings: BookingRecord[]
 ): BookingRecord | null {
   if (!checkIn || !checkOut) return null;
-  const start = new Date(checkIn).getTime();
-  const end = new Date(checkOut).getTime();
+  const start = parseDayUtc(checkIn);
+  const end = parseDayUtc(checkOut);
   if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return null;
 
   for (const b of bookings) {
@@ -146,8 +160,8 @@ function isUnitAvailable(
   bookings: BookingRecord[]
 ): boolean {
   if (!checkIn || !checkOut) return true;
-  const start = new Date(checkIn).getTime();
-  const end = new Date(checkOut).getTime();
+  const start = parseDayUtc(checkIn);
+  const end = parseDayUtc(checkOut);
   if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return true;
 
   const blockedByCatalog = unit.blockedDateRanges.some((range) => {
@@ -158,6 +172,12 @@ function isUnitAvailable(
 
   if (blockedByCatalog) return false;
   return findBlockingBooking(unit, checkIn, checkOut, bookings) === null;
+}
+
+function isSingleRoomUnit(unit: PropertyUnit): boolean {
+  const code = unit.unitCode.trim().toUpperCase();
+  if (SINGLE_ROOM_CODES.has(code)) return true;
+  return unit.name.toLowerCase().includes('single room');
 }
 
 function normalizeRoomToken(value: string): string {
@@ -227,12 +247,13 @@ export default function HomePage() {
   const [selectedLocation, setSelectedLocation] = useState<
     'All' | LocationName
   >('All');
-  const [selectedCategory, setSelectedCategory] = useState<
-    'All' | PropertyCategory
-  >('All');
+  const [selectedCategory, setSelectedCategory] =
+    useState<CategoryFilter>('All');
   const [checkIn, setCheckIn] = useState<string>('');
   const [checkOut, setCheckOut] = useState<string>('');
-  const [guests, setGuests] = useState<number>(2);
+  // Default to 1 guest so Single Rooms (ABM-OGB-03/07/08) display on initial load
+  const [guests, setGuests] = useState<number>(1);
+  const [ignoreGuestCap, setIgnoreGuestCap] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [copyrightYear, setCopyrightYear] = useState<number>(2026);
 
@@ -578,18 +599,19 @@ export default function HomePage() {
     }
   };
 
-  const filteredProperties = useMemo(() => {
+  const capacityFilteredProperties = useMemo(() => {
     return catalog.filter((unit) => {
       if (selectedLocation !== 'All' && unit.location !== selectedLocation) {
         return false;
       }
-      if (selectedCategory !== 'All' && unit.category !== selectedCategory) {
-        return false;
+      if (selectedCategory !== 'All') {
+        if (selectedCategory === 'Single Room') {
+          if (!isSingleRoomUnit(unit)) return false;
+        } else if (unit.category !== selectedCategory) {
+          return false;
+        }
       }
-      if (guests > unit.maxGuests) {
-        return false;
-      }
-      if (!isUnitAvailable(unit, checkIn, checkOut, bookings)) {
+      if (!ignoreGuestCap && guests > unit.maxGuests) {
         return false;
       }
       if (searchQuery.trim()) {
@@ -610,12 +632,29 @@ export default function HomePage() {
     catalog,
     selectedLocation,
     selectedCategory,
+    ignoreGuestCap,
     guests,
-    checkIn,
-    checkOut,
     searchQuery,
-    bookings,
   ]);
+
+  const hiddenByGuestCapacityCount = useMemo(() => {
+    if (!ignoreGuestCap || guests <= 1) return 0;
+    return catalog.filter((unit) => {
+      if (selectedLocation !== 'All' && unit.location !== selectedLocation) {
+        return false;
+      }
+      return guests > unit.maxGuests;
+    }).length;
+  }, [catalog, selectedLocation, ignoreGuestCap, guests]);
+
+  const filteredProperties = useMemo(() => {
+    return capacityFilteredProperties.filter((unit) =>
+      isUnitAvailable(unit, checkIn, checkOut, bookings)
+    );
+  }, [capacityFilteredProperties, checkIn, checkOut, bookings]);
+
+  const hiddenByDateLockCount =
+    capacityFilteredProperties.length - filteredProperties.length;
 
   const activeLocationSpec = useMemo(() => {
     if (selectedLocation === 'All') return null;
@@ -808,7 +847,11 @@ export default function HomePage() {
                   </label>
                   <select
                     value={guests}
-                    onChange={(e) => setGuests(Number(e.target.value))}
+                    onChange={(e) => {
+                      const nextGuests = Number(e.target.value);
+                      setGuests(nextGuests);
+                      if (nextGuests === 1) setIgnoreGuestCap(true);
+                    }}
                     className="w-full border border-stone-300 rounded px-3 py-2 focus:outline-none focus:border-[#dfa974]"
                   >
                     {[1, 2, 3, 4, 5, 6].map((n) => (
@@ -826,11 +869,21 @@ export default function HomePage() {
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="e.g. Room 101, Lagos Apt"
+                    placeholder="e.g. ABM-OGB-03"
                     className="w-full border border-stone-300 rounded px-3 py-2 focus:outline-none focus:border-[#dfa974]"
                   />
                 </div>
               </div>
+
+              <label className="flex items-center gap-2 text-xs text-stone-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={ignoreGuestCap}
+                  onChange={(e) => setIgnoreGuestCap(e.target.checked)}
+                  className="accent-[#dfa974]"
+                />
+                <span>Include Single Rooms even when searching multi-guest</span>
+              </label>
 
               <a
                 href="#rooms"
@@ -902,7 +955,7 @@ export default function HomePage() {
                   key={cat}
                   type="button"
                   onClick={() => setSelectedCategory(cat)}
-                  className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition ${
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
                     active
                       ? 'bg-[#dfa974] text-white shadow-xs'
                       : 'bg-white text-stone-700 border border-stone-200 hover:border-[#dfa974]'
@@ -914,6 +967,28 @@ export default function HomePage() {
             })}
           </div>
         </div>
+
+        {(hiddenByGuestCapacityCount > 0 || hiddenByDateLockCount > 0) && (
+          <div className="mb-6 bg-stone-100 border border-stone-200 text-stone-700 rounded-xl px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3">
+            <span>
+              {hiddenByGuestCapacityCount > 0
+                ? `${hiddenByGuestCapacityCount} room(s) below ${guests} guests hidden. `
+                : ''}
+              {hiddenByDateLockCount > 0
+                ? `${hiddenByDateLockCount} room(s) hidden due to active bookings or date blocks.`
+                : ''}
+            </span>
+            {hiddenByGuestCapacityCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setIgnoreGuestCap(true)}
+                className="text-[#dfa974] font-bold hover:underline cursor-pointer"
+              >
+                Show Single Rooms
+              </button>
+            )}
+          </div>
+        )}
 
         {availabilityAlert && (
           <div className="mb-6 bg-amber-50 border border-amber-300 text-amber-950 rounded-xl p-4 text-sm font-medium flex items-center justify-between gap-3">
@@ -942,9 +1017,10 @@ export default function HomePage() {
                 setSelectedLocation('All');
                 setSelectedCategory('All');
                 setGuests(1);
+                setIgnoreGuestCap(true);
                 setSearchQuery('');
               }}
-              className="bg-[#dfa974] text-white text-xs font-semibold uppercase tracking-wider px-5 py-2.5 rounded"
+              className="bg-[#dfa974] text-white text-xs font-semibold uppercase tracking-wider px-5 py-2.5 rounded cursor-pointer"
             >
               Reset Filters
             </button>
