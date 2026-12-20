@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateStaffCredentials } from '@/app/api/staff/route';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
+import {
+  ADMIN_SESSION_COOKIE,
+  signAdminSessionToken,
+} from '@/lib/pms/adminAuth';
 
 export async function POST(request: NextRequest) {
   try {
@@ -44,13 +48,30 @@ export async function POST(request: NextRequest) {
       details: `${user.fullName} (${user.role}) logged into Abmato portal.`,
     });
 
-    return NextResponse.json(
+    const response = NextResponse.json(
       {
         authenticated: true,
         user,
       },
       { status: 200 }
     );
+
+    const token = await signAdminSessionToken({
+      email: user.email,
+      role: user.role,
+    });
+
+    if (token) {
+      response.cookies.set(ADMIN_SESSION_COOKIE, token, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+        path: '/',
+        maxAge: 60 * 60 * 12,
+      });
+    }
+
+    return response;
   } catch {
     return NextResponse.json(
       { error: 'Invalid login payload.' },

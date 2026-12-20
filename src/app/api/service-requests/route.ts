@@ -199,7 +199,8 @@ async function tryLoadServiceRequestsFromMySql(
 
       if (!Array.isArray(rows) || rows.length === 0) return null;
 
-      return rows.map((row: Record<string, unknown>) => {
+      return rows.map((rawRow) => {
+        const row = rawRow as Record<string, unknown>;
         const paymentMode = (
           row.payment_mode ? String(row.payment_mode) : 'BILL_TO_ROOM'
         ) as MenuPaymentMode;

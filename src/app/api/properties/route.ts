@@ -147,57 +147,56 @@ async function tryLoadUnitsFromMySql(
         return null;
       }
 
-      const mapped: PropertyUnit[] = rows.map(
-        (row: Record<string, unknown>) => {
-          const unitCode = String(row.unit_code);
-          const location = inferLocationFromRow(row, unitCode);
-          const locSpec = ABMATO_LOCATIONS.find((l) => l.id === location);
-          const heroImage = String(row.hero_image || '/img/room/room-1.jpg');
-          const name = String(row.name);
+      const mapped: PropertyUnit[] = rows.map((rawRow) => {
+        const row = rawRow as Record<string, unknown>;
+        const unitCode = String(row.unit_code);
+        const location = inferLocationFromRow(row, unitCode);
+        const locSpec = ABMATO_LOCATIONS.find((l) => l.id === location);
+        const heroImage = String(row.hero_image || '/img/room/room-1.jpg');
+        const name = String(row.name);
 
-          return {
-            id: String(row.id),
-            propertyId: String(row.property_id),
-            location,
-            apartmentName: row.apartment_name
-              ? String(row.apartment_name)
-              : `Abmato ${location}`,
-            name,
-            unitCode,
-            category: String(row.category) as PropertyCategory,
-            city: locSpec?.cityLabel ?? location,
-            country: 'Nigeria',
-            maxGuests: Number(row.max_guests ?? 2),
-            bedrooms: Number(row.bedrooms ?? 1),
-            bathrooms: Number(row.bathrooms ?? 1),
-            sizeSqm: Number(row.size_sqm ?? 55),
-            bedType: String(row.bed_type || 'King Bed'),
-            nightlyRateNGN: Number(row.nightly_rate_ngn),
-            cleaningFeeNGN: Number(row.cleaning_fee_ngn ?? 15000),
-            serviceFeeRate: Number(row.service_fee_rate ?? 0.1),
-            rating: Number(row.rating ?? 4.9),
-            reviewCount: Number(row.review_count ?? 12),
-            isInstantBook: Boolean(row.is_instant_book ?? 1),
-            heroImage,
-            gallery: [heroImage, '/img/room/room-details.jpg'],
-            highlights: [
-              `Location: ${location}`,
-              '24/7 Power & Concierge',
-              'Instant Booking',
-            ],
-            amenities: [
-              'Free Wi-Fi',
-              'Smart TV',
-              'Air Conditioning',
-              '24/7 Security',
-            ],
-            description: row.description
-              ? String(row.description)
-              : `${name} in ${location} under Abmato Vacation Home.`,
-            blockedDateRanges: [],
-          };
-        }
-      );
+        return {
+          id: String(row.id),
+          propertyId: String(row.property_id),
+          location,
+          apartmentName: row.apartment_name
+            ? String(row.apartment_name)
+            : `Abmato ${location}`,
+          name,
+          unitCode,
+          category: String(row.category) as PropertyCategory,
+          city: locSpec?.cityLabel ?? location,
+          country: 'Nigeria',
+          maxGuests: Number(row.max_guests ?? 2),
+          bedrooms: Number(row.bedrooms ?? 1),
+          bathrooms: Number(row.bathrooms ?? 1),
+          sizeSqm: Number(row.size_sqm ?? 55),
+          bedType: String(row.bed_type || 'King Bed'),
+          nightlyRateNGN: Number(row.nightly_rate_ngn),
+          cleaningFeeNGN: Number(row.cleaning_fee_ngn ?? 15000),
+          serviceFeeRate: Number(row.service_fee_rate ?? 0.1),
+          rating: Number(row.rating ?? 4.9),
+          reviewCount: Number(row.review_count ?? 12),
+          isInstantBook: Boolean(row.is_instant_book ?? 1),
+          heroImage,
+          gallery: [heroImage, '/img/room/room-details.jpg'],
+          highlights: [
+            `Location: ${location}`,
+            '24/7 Power & Concierge',
+            'Instant Booking',
+          ],
+          amenities: [
+            'Free Wi-Fi',
+            'Smart TV',
+            'Air Conditioning',
+            '24/7 Security',
+          ],
+          description: row.description
+            ? String(row.description)
+            : `${name} in ${location} under Abmato Vacation Home.`,
+          blockedDateRanges: [],
+        };
+      });
 
       if (
         locationParam &&

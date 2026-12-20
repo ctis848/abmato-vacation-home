@@ -42,6 +42,12 @@ const MENU_DEPARTMENTS: Array<'All' | ServiceDepartment> = [
 const PENDING_CHECKOUT_STORAGE_KEY = 'abmato_pending_checkout';
 const CONFIRMED_BOOKINGS_STORAGE_KEY = 'abmato_confirmed_bookings';
 
+const BLOCKING_BOOKING_STATUSES = new Set([
+  'CONFIRMED',
+  'CHECKED_IN',
+  'PENDING_HOLD',
+]);
+
 interface PendingCheckoutMeta {
   unitId?: string;
   checkIn?: string;
@@ -76,24 +82,82 @@ function extractBlockedBounds(range: BlockedDateRange): {
   return { from, to };
 }
 
+function rangesOverlap(
+  aStartStr: string,
+  aEndStr: string,
+  bStartStr: string,
+  bEndStr: string
+): boolean {
+  const aStart = new Date(aStartStr).getTime();
+  const aEnd = new Date(aEndStr).getTime();
+  const bStart = new Date(bStartStr).getTime();
+  const bEnd = new Date(bEndStr).getTime();
+  if (
+    Number.isNaN(aStart) ||
+    Number.isNaN(aEnd) ||
+    Number.isNaN(bStart) ||
+    Number.isNaN(bEnd)
+  ) {
+    return false;
+  }
+  return aStart < bEnd && aEnd > bStart;
+}
+
+function bookingMatchesUnit(b: BookingRecord, unit: PropertyUnit): boolean {
+  if (b.unit.id === unit.id) return true;
+  if (
+    b.unit.unitCode &&
+    unit.unitCode &&
+    b.unit.unitCode.trim().toUpperCase() === unit.unitCode.trim().toUpperCase() &&
+    b.unit.location === unit.location
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function findBlockingBooking(
+  unit: PropertyUnit,
+  checkIn: string,
+  checkOut: string,
+  bookings: BookingRecord[]
+): BookingRecord | null {
+  if (!checkIn || !checkOut) return null;
+  const start = new Date(checkIn).getTime();
+  const end = new Date(checkOut).getTime();
+  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return null;
+
+  for (const b of bookings) {
+    if (!BLOCKING_BOOKING_STATUSES.has(String(b.status).toUpperCase())) {
+      continue;
+    }
+    if (!bookingMatchesUnit(b, unit)) continue;
+    if (rangesOverlap(checkIn, checkOut, b.quote.checkIn, b.quote.checkOut)) {
+      return b;
+    }
+  }
+  return null;
+}
+
 function isUnitAvailable(
   unit: PropertyUnit,
   checkIn: string,
-  checkOut: string
+  checkOut: string,
+  bookings: BookingRecord[]
 ): boolean {
   if (!checkIn || !checkOut) return true;
   const start = new Date(checkIn).getTime();
   const end = new Date(checkOut).getTime();
   if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return true;
 
-  return !unit.blockedDateRanges.some((range) => {
+  const blockedByCatalog = unit.blockedDateRanges.some((range) => {
     const { from, to } = extractBlockedBounds(range);
     if (!from || !to) return false;
-    const bStart = new Date(from).getTime();
-    const bEnd = new Date(to).getTime();
-    if (Number.isNaN(bStart) || Number.isNaN(bEnd)) return false;
-    return start < bEnd && end > bStart;
+    return rangesOverlap(checkIn, checkOut, from, to);
   });
+
+  if (blockedByCatalog) return false;
+  return findBlockingBooking(unit, checkIn, checkOut, bookings) === null;
 }
 
 function normalizeRoomToken(value: string): string {
@@ -109,6 +173,18 @@ function readSessionConfirmedBookings(): BookingRecord[] {
     return Array.isArray(parsed) ? (parsed as BookingRecord[]) : [];
   } catch {
     return [];
+  }
+}
+
+function writeSessionConfirmedBookings(records: BookingRecord[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(
+      CONFIRMED_BOOKINGS_STORAGE_KEY,
+      JSON.stringify(records)
+    );
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -128,6 +204,23 @@ function mergeBookingsByReference(
   );
 }
 
+function bookingStatusBadgeClass(status: string): string {
+  switch (status) {
+    case 'CONFIRMED':
+      return 'bg-emerald-100 text-emerald-800';
+    case 'CHECKED_IN':
+      return 'bg-sky-100 text-sky-800';
+    case 'COMPLETED':
+      return 'bg-stone-200 text-stone-800';
+    case 'PENDING_HOLD':
+      return 'bg-amber-100 text-amber-900';
+    case 'CANCELLED':
+      return 'bg-rose-100 text-rose-800';
+    default:
+      return 'bg-stone-100 text-stone-700';
+  }
+}
+
 export default function HomePage() {
   const [currency, setCurrency] = useState<CurrencyCode>('NGN');
   const [catalog, setCatalog] = useState<PropertyUnit[]>(ABMATO_PROPERTIES);
@@ -143,7 +236,12 @@ export default function HomePage() {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [copyrightYear, setCopyrightYear] = useState<number>(2026);
 
-  // Menu Chart & Kitchen/Frontdesk Guest Request State
+  const [availabilityAlert, setAvailabilityAlert] = useState<string | null>(
+    null
+  );
+  const [checkInActionRef, setCheckInActionRef] = useState<string | null>(null);
+  const [checkInNotice, setCheckInNotice] = useState<string | null>(null);
+
   const [menuItems, setMenuItems] = useState<MenuChartItem[]>(() =>
     ABMATO_SERVICE_MENU.map((item) => ({
       ...item,
@@ -180,11 +278,12 @@ export default function HomePage() {
   useEffect(() => {
     let active = true;
 
-    async function syncLiveCatalogAndMenu() {
+    async function syncLiveCatalogMenuAndFx() {
       try {
-        const [propRes, menuRes] = await Promise.all([
+        const [propRes, menuRes, fxRes] = await Promise.all([
           fetch('/api/properties', { cache: 'no-store' }),
           fetch('/api/menu-chart', { cache: 'no-store' }),
+          fetch('/api/currencies', { cache: 'no-store' }),
         ]);
         if (!active) return;
 
@@ -206,12 +305,16 @@ export default function HomePage() {
             setMenuItems(menuData.items as MenuChartItem[]);
           }
         }
+
+        if (fxRes.ok) {
+          await fxRes.json().catch(() => null);
+        }
       } catch {
         // Fallback to static catalog and menu
       }
     }
 
-    void syncLiveCatalogAndMenu();
+    void syncLiveCatalogMenuAndFx();
     return () => {
       active = false;
     };
@@ -226,7 +329,9 @@ export default function HomePage() {
         const serverBookings = Array.isArray(data.bookings)
           ? (data.bookings as BookingRecord[])
           : [];
-        setBookings(mergeBookingsByReference(serverBookings, sessionBookings));
+        const merged = mergeBookingsByReference(serverBookings, sessionBookings);
+        setBookings(merged);
+        writeSessionConfirmedBookings(merged);
         return;
       }
     } catch {
@@ -249,7 +354,6 @@ export default function HomePage() {
     };
   }, [refreshBookings]);
 
-  // Reopen BookingModal on Flutterwave return so callback verification executes
   useEffect(() => {
     if (typeof window === 'undefined' || callbackReopenHandledRef.current) {
       return;
@@ -282,16 +386,19 @@ export default function HomePage() {
     if (!matchedUnit) return;
 
     callbackReopenHandledRef.current = true;
-    if (pending.checkIn) setCheckIn(pending.checkIn);
-    if (pending.checkOut) setCheckOut(pending.checkOut);
-    if (typeof pending.guests === 'number' && pending.guests > 0) {
-      setGuests(pending.guests);
-    }
-    if (pending.currency) setCurrency(pending.currency);
-    setBookingUnit(matchedUnit);
+    const nextPending = pending;
+
+    queueMicrotask(() => {
+      if (nextPending.checkIn) setCheckIn(nextPending.checkIn);
+      if (nextPending.checkOut) setCheckOut(nextPending.checkOut);
+      if (typeof nextPending.guests === 'number' && nextPending.guests > 0) {
+        setGuests(nextPending.guests);
+      }
+      if (nextPending.currency) setCurrency(nextPending.currency);
+      setBookingUnit(matchedUnit);
+    });
   }, [catalog]);
 
-  // Auto-match checked-in/active guest details when reference room number changes
   const matchedGuestBooking = useMemo<BookingRecord | null>(() => {
     const rawQuery = referenceRoomNumber.trim();
     const rawRef = bookingReference.trim().toUpperCase();
@@ -311,7 +418,7 @@ export default function HomePage() {
       if (b.unit.location === serviceLocation) {
         score += 10;
       }
-      if (String(b.status) === 'CHECKED_IN') {
+      if (b.status === 'CHECKED_IN') {
         score += 25;
       } else if (b.status === 'CONFIRMED') {
         score += 15;
@@ -362,8 +469,10 @@ export default function HomePage() {
     if (lastAutoFilledRefKey.current === key) return;
     lastAutoFilledRefKey.current = key;
 
-    setServiceGuestName(matchedGuestBooking.guest.fullName);
-    setBookingReference(matchedGuestBooking.bookingReference);
+    queueMicrotask(() => {
+      setServiceGuestName(matchedGuestBooking.guest.fullName);
+      setBookingReference(matchedGuestBooking.bookingReference);
+    });
   }, [matchedGuestBooking, referenceRoomNumber, serviceLocation]);
 
   const availableMenuItems = useMemo(() => {
@@ -390,8 +499,7 @@ export default function HomePage() {
   const toggleMenuSelection = (item: MenuChartItem) => {
     setSelectedMenuIds((prev) => {
       const exists = prev.includes(item.id);
-      const next = exists ? prev.filter((id) => id !== item.id) : [...prev, item.id];
-      return next;
+      return exists ? prev.filter((id) => id !== item.id) : [...prev, item.id];
     });
     setServiceDepartment(item.department);
   };
@@ -422,11 +530,16 @@ export default function HomePage() {
     const primaryDept: ServiceDepartment =
       chosenMenuObjects[0]?.department ?? serviceDepartment;
 
+    const idempotencyKey = `srv-${serviceLocation.toLowerCase()}-${normalizeRoomToken(cleanRoomRef)}-${Date.now()}`;
+
     setServiceSubmitting(true);
     try {
       const res = await fetch('/api/service-requests', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
         body: JSON.stringify({
           location: serviceLocation,
           roomOrApartment: matchedGuestBooking
@@ -476,7 +589,7 @@ export default function HomePage() {
       if (guests > unit.maxGuests) {
         return false;
       }
-      if (!isUnitAvailable(unit, checkIn, checkOut)) {
+      if (!isUnitAvailable(unit, checkIn, checkOut, bookings)) {
         return false;
       }
       if (searchQuery.trim()) {
@@ -501,6 +614,7 @@ export default function HomePage() {
     checkIn,
     checkOut,
     searchQuery,
+    bookings,
   ]);
 
   const activeLocationSpec = useMemo(() => {
@@ -509,8 +623,63 @@ export default function HomePage() {
   }, [selectedLocation]);
 
   const handleBookingCreated = useCallback((record: BookingRecord) => {
-    setBookings((prev) => mergeBookingsByReference([record], prev));
+    setBookings((prev) => {
+      const merged = mergeBookingsByReference([record], prev);
+      writeSessionConfirmedBookings(merged);
+      return merged;
+    });
+    setAvailabilityAlert(null);
   }, []);
+
+  const handleGuestOnlineCheckIn = async (booking: BookingRecord) => {
+    setCheckInNotice(null);
+    setCheckInActionRef(booking.bookingReference);
+
+    try {
+      await fetch(
+        `/api/bookings/${encodeURIComponent(booking.bookingReference)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'CHECKED_IN',
+            checkInSource: 'GUEST_ONLINE',
+          }),
+        }
+      );
+    } catch {
+      // Proceed with session update if offline / fallback store
+    }
+
+    setBookings((prev) => {
+      const updated: BookingRecord[] = prev.map((item) =>
+        item.bookingReference === booking.bookingReference
+          ? { ...item, status: 'CHECKED_IN' }
+          : item
+      );
+      writeSessionConfirmedBookings(updated);
+      return updated;
+    });
+
+    setCheckInNotice(
+      `Checked in online for ${booking.unit.name} (${booking.bookingReference}). This room is now locked against duplicate bookings.`
+    );
+    setCheckInActionRef(null);
+  };
+
+  const handleProceedToBooking = (unit: PropertyUnit) => {
+    setAvailabilityAlert(null);
+    const conflict = findBlockingBooking(unit, checkIn, checkOut, bookings);
+    if (conflict) {
+      setDetailUnit(null);
+      setAvailabilityAlert(
+        `${unit.name} (${unit.unitCode}) is unavailable from ${conflict.quote.checkIn} to ${conflict.quote.checkOut} — already ${conflict.status}. Please pick different dates or another room.`
+      );
+      return;
+    }
+    setDetailUnit(null);
+    setBookingUnit(unit);
+  };
 
   return (
     <div
@@ -522,12 +691,12 @@ export default function HomePage() {
         onCurrencyChange={setCurrency}
         bookingCount={bookings.length}
         onOpenBookingsModal={() => {
+          setCheckInNotice(null);
           void refreshBookings();
           setBookingsModalOpen(true);
         }}
       />
 
-      {/* Hero Section */}
       <section className="relative bg-[#19191a] text-white overflow-hidden">
         <div
           className="absolute inset-0 bg-cover bg-center opacity-45"
@@ -544,8 +713,9 @@ export default function HomePage() {
             <p className="text-stone-200 text-base sm:text-lg max-w-2xl leading-relaxed">
               Hospitality across <strong>Abuja</strong>, <strong>Lagos</strong>,
               and <strong>Ogbomosho</strong> with rooms &amp; apartments,
-              live Menu Chart ordering with Kitchen &amp; Frontdesk alerts, and
-              instant online payment in NGN, USD, EUR, or GBP.
+              live Menu Chart ordering with Kitchen &amp; Frontdesk alerts,
+              online guest check-in, and instant online payment in NGN, USD,
+              EUR, or GBP.
             </p>
             <div className="flex flex-wrap items-center gap-4 pt-2">
               <a
@@ -554,6 +724,17 @@ export default function HomePage() {
               >
                 Explore Rooms
               </a>
+              <button
+                type="button"
+                onClick={() => {
+                  setCheckInNotice(null);
+                  void refreshBookings();
+                  setBookingsModalOpen(true);
+                }}
+                className="border border-white/40 hover:border-[#dfa974] hover:text-[#dfa974] text-white text-xs font-semibold uppercase tracking-widest px-6 py-3.5 rounded transition cursor-pointer"
+              >
+                Online Check-In
+              </button>
               <a
                 href="#menu-chart"
                 className="border border-white/40 hover:border-[#dfa974] hover:text-[#dfa974] text-white text-xs font-semibold uppercase tracking-widest px-6 py-3.5 rounded transition"
@@ -563,7 +744,6 @@ export default function HomePage() {
             </div>
           </div>
 
-          {/* Search & Availability Widget */}
           <div className="lg:col-span-5 bg-white text-stone-900 rounded-xl p-6 shadow-2xl border border-stone-100">
             <h2 className="font-serif text-xl font-bold text-stone-900 mb-1">
               Check Room Availability
@@ -663,7 +843,6 @@ export default function HomePage() {
         </div>
       </section>
 
-      {/* Three Locations Overview Strip */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 -mt-6 relative z-10 w-full">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {ABMATO_LOCATIONS.map((loc) => {
@@ -699,12 +878,11 @@ export default function HomePage() {
         </div>
       </section>
 
-      {/* Rooms & Apartments Catalog */}
       <section
         id="rooms"
         className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 w-full"
       >
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-8">
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-6">
           <div>
             <p className="text-xs uppercase tracking-[0.2em] text-[#dfa974] font-bold">
               {activeLocationSpec
@@ -736,6 +914,19 @@ export default function HomePage() {
             })}
           </div>
         </div>
+
+        {availabilityAlert && (
+          <div className="mb-6 bg-amber-50 border border-amber-300 text-amber-950 rounded-xl p-4 text-sm font-medium flex items-center justify-between gap-3">
+            <span>{availabilityAlert}</span>
+            <button
+              type="button"
+              onClick={() => setAvailabilityAlert(null)}
+              className="text-amber-800 hover:text-amber-950 text-lg leading-none cursor-pointer"
+            >
+              &times;
+            </button>
+          </div>
+        )}
 
         {filteredProperties.length === 0 ? (
           <div className="bg-white border border-stone-200 rounded-xl p-12 text-center space-y-3">
@@ -772,7 +963,6 @@ export default function HomePage() {
         )}
       </section>
 
-      {/* Menu Chart Section (Between Rooms and Services) */}
       <section
         id="menu-chart"
         className="bg-white border-y border-stone-200 py-14"
@@ -815,7 +1005,6 @@ export default function HomePage() {
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-            {/* Available Menu Items List */}
             <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               {availableMenuItems.map((item) => {
                 const checked = selectedMenuIds.includes(item.id);
@@ -859,7 +1048,6 @@ export default function HomePage() {
               })}
             </div>
 
-            {/* Guest Reference Room & Kitchen / Frontdesk Dispatch Form */}
             <form
               onSubmit={handleSubmitServiceRequest}
               className="lg:col-span-5 bg-[#f9f8f6] border border-stone-200 rounded-xl p-6 space-y-4 shadow-xs"
@@ -1057,7 +1245,6 @@ export default function HomePage() {
         </div>
       </section>
 
-      {/* Services Section */}
       <section
         id="services"
         className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 w-full"
@@ -1101,7 +1288,6 @@ export default function HomePage() {
         </div>
       </section>
 
-      {/* About & Footer */}
       <footer
         id="about"
         className="mt-auto bg-[#19191a] text-stone-300 pt-14 pb-8"
@@ -1160,20 +1346,15 @@ export default function HomePage() {
         </div>
       </footer>
 
-      {/* Property Details Modal */}
       {detailUnit && (
         <PropertyDetailModal
           unit={detailUnit}
           currency={currency}
           onClose={() => setDetailUnit(null)}
-          onProceedToBooking={(u) => {
-            setDetailUnit(null);
-            setBookingUnit(u);
-          }}
+          onProceedToBooking={handleProceedToBooking}
         />
       )}
 
-      {/* Booking & Payment Modal */}
       {bookingUnit && (
         <BookingModal
           unit={bookingUnit}
@@ -1186,62 +1367,100 @@ export default function HomePage() {
         />
       )}
 
-      {/* My Bookings Lookup Modal */}
       {bookingsModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl max-w-2xl w-full max-h-[85vh] overflow-y-auto shadow-2xl border border-stone-200">
             <div className="bg-[#19191a] text-white px-6 py-4 flex items-center justify-between sticky top-0">
               <div>
                 <h3 className="font-serif text-lg font-bold">
-                  Confirmed Reservations ({bookings.length})
+                  Reservations &amp; Online Check-In ({bookings.length})
                 </h3>
                 <p className="text-xs text-stone-400">
-                  Booking references and payment receipts
+                  Booking references, receipts, and guest self check-in
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setBookingsModalOpen(false)}
-                className="text-stone-300 hover:text-white text-2xl leading-none"
+                className="text-stone-300 hover:text-white text-2xl leading-none cursor-pointer"
               >
                 &times;
               </button>
             </div>
 
             <div className="p-6 space-y-4">
+              {checkInNotice && (
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg p-3 text-xs font-semibold">
+                  {checkInNotice}
+                </div>
+              )}
+
               {bookings.length === 0 ? (
                 <p className="text-sm text-stone-500 text-center py-8">
                   No reservations yet. Select any room and click &ldquo;Book
                   Now&rdquo; to create one.
                 </p>
               ) : (
-                bookings.map((b) => (
-                  <div
-                    key={b.bookingReference}
-                    className="border border-stone-200 rounded-lg p-4 bg-[#f9f8f6] space-y-2 text-sm"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono font-bold text-stone-900">
-                        {b.bookingReference}
-                      </span>
-                      <span className="text-xs font-semibold px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                        {b.status} &bull; {b.gateway}
-                      </span>
+                bookings.map((b) => {
+                  const statusUpper = String(b.status).toUpperCase();
+                  const canCheckInOnline = statusUpper === 'CONFIRMED';
+                  const isCheckingIn =
+                    checkInActionRef === b.bookingReference;
+
+                  return (
+                    <div
+                      key={b.bookingReference}
+                      className="border border-stone-200 rounded-lg p-4 bg-[#f9f8f6] space-y-2 text-sm"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-stone-900">
+                          {b.bookingReference}
+                        </span>
+                        <span
+                          className={`text-xs font-semibold px-2.5 py-0.5 rounded ${bookingStatusBadgeClass(
+                            statusUpper
+                          )}`}
+                        >
+                          {b.status} &bull; {b.gateway}
+                        </span>
+                      </div>
+                      <p className="font-semibold text-stone-800">
+                        {b.unit.name} ({b.unit.location} &bull;{' '}
+                        {b.unit.unitCode})
+                      </p>
+                      <p className="text-xs text-stone-600">
+                        Guest: {b.guest.fullName} ({b.guest.email}) &bull;{' '}
+                        {b.quote.checkIn} to {b.quote.checkOut} (
+                        {b.quote.nights} nights)
+                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <p className="text-sm font-bold text-[#dfa974]">
+                          Total Paid:{' '}
+                          {formatMoneyFromNGN(b.quote.totalAmountNGN, currency)}
+                        </p>
+
+                        {canCheckInOnline && (
+                          <button
+                            type="button"
+                            disabled={isCheckingIn}
+                            onClick={() => void handleGuestOnlineCheckIn(b)}
+                            className="bg-sky-700 hover:bg-sky-800 disabled:opacity-60 text-white text-xs font-semibold uppercase tracking-wider px-4 py-2 rounded transition cursor-pointer"
+                          >
+                            {isCheckingIn
+                              ? 'Checking In...'
+                              : 'Check In Online'}
+                          </button>
+                        )}
+
+                        {statusUpper === 'CHECKED_IN' && (
+                          <span className="text-xs font-bold text-sky-800 bg-sky-100 px-3 py-1 rounded">
+                            Checked In &bull; Room Locked
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <p className="font-semibold text-stone-800">
-                      {b.unit.name} ({b.unit.location} &bull; {b.unit.unitCode})
-                    </p>
-                    <p className="text-xs text-stone-600">
-                      Guest: {b.guest.fullName} ({b.guest.email}) &bull;{' '}
-                      {b.quote.checkIn} to {b.quote.checkOut} ({b.quote.nights}{' '}
-                      nights)
-                    </p>
-                    <p className="text-sm font-bold text-[#dfa974]">
-                      Total Paid:{' '}
-                      {formatMoneyFromNGN(b.quote.totalAmountNGN, currency)}
-                    </p>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

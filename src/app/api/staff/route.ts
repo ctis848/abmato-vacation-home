@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import type { RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import { LocationName, StaffRole, StaffUser } from '@/types/booking';
 import { createMySqlConnection } from '@/lib/db';
@@ -14,6 +15,17 @@ interface StoredStaffUser {
   isActive: boolean;
   createdAt: string;
   passwordHash: string;
+}
+
+interface StaffUserRow extends RowDataPacket {
+  id: string;
+  full_name: string;
+  email: string;
+  password_hash: string | null;
+  role: string;
+  location: string;
+  is_active: number | boolean;
+  created_at: Date | string;
 }
 
 const VALID_ROLES: StaffRole[] = [
@@ -114,7 +126,8 @@ async function tryPersistStaffUserToMySql(
     } finally {
       await conn.end();
     }
-  } catch {
+  } catch (err) {
+    console.error('[staff] tryPersistStaffUserToMySql failed:', err);
     return false;
   }
 }
@@ -130,7 +143,8 @@ async function tryDeleteStaffUserFromMySql(id: string): Promise<boolean> {
     } finally {
       await conn.end();
     }
-  } catch {
+  } catch (err) {
+    console.error('[staff] tryDeleteStaffUserFromMySql failed:', err);
     return false;
   }
 }
@@ -141,14 +155,14 @@ async function tryLoadStaffUsersFromMySql(): Promise<StoredStaffUser[] | null> {
     if (!conn) return null;
 
     try {
-      const [rows] = await conn.execute(
+      const [rows] = await conn.execute<StaffUserRow[]>(
         `SELECT id, full_name, email, password_hash, role, location, is_active, created_at
          FROM staff_users
          ORDER BY created_at DESC`
       );
       if (!Array.isArray(rows) || rows.length === 0) return null;
 
-      return rows.map((row: Record<string, unknown>) => ({
+      return rows.map((row) => ({
         id: String(row.id),
         fullName: String(row.full_name),
         email: String(row.email).trim().toLowerCase(),
@@ -164,7 +178,8 @@ async function tryLoadStaffUsersFromMySql(): Promise<StoredStaffUser[] | null> {
     } finally {
       await conn.end();
     }
-  } catch {
+  } catch (err) {
+    console.error('[staff] tryLoadStaffUsersFromMySql failed:', err);
     return null;
   }
 }
@@ -332,7 +347,8 @@ export async function POST(request: NextRequest) {
       },
       { status: 201 }
     );
-  } catch {
+  } catch (err) {
+    console.error('[staff] POST failed:', err);
     return NextResponse.json(
       { error: 'Invalid staff creation payload.' },
       { status: 400 }
@@ -449,7 +465,8 @@ export async function PATCH(request: NextRequest) {
       },
       { status: 200 }
     );
-  } catch {
+  } catch (err) {
+    console.error('[staff] PATCH failed:', err);
     return NextResponse.json(
       { error: 'Invalid staff update payload.' },
       { status: 400 }
@@ -496,6 +513,13 @@ export async function DELETE(request: NextRequest) {
       );
     }
 
+    const dbUsers = await tryLoadStaffUsersFromMySql();
+    if (dbUsers && dbUsers.length > 0) {
+      for (const dbUser of dbUsers) {
+        upsertInMemoryStaffUser(dbUser);
+      }
+    }
+
     const idx = staffStore.findIndex((u) => u.id === targetId);
     if (idx !== -1) {
       staffStore.splice(idx, 1);
@@ -512,7 +536,8 @@ export async function DELETE(request: NextRequest) {
     });
 
     return NextResponse.json({ message: 'Staff user deleted.' }, { status: 200 });
-  } catch {
+  } catch (err) {
+    console.error('[staff] DELETE failed:', err);
     return NextResponse.json(
       { error: 'Could not delete staff user.' },
       { status: 400 }

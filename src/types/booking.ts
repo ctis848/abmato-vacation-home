@@ -14,6 +14,7 @@ export type PaymentGateway = 'Flutterwave';
 export type BookingStatus =
   | 'PENDING_PAYMENT'
   | 'CONFIRMED'
+  | 'CHECKED_IN'
   | 'CANCELLED'
   | 'COMPLETED';
 

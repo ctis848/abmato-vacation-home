@@ -1,0 +1,4670 @@
+Batch 1 — API Routes (no-explicit-any)
+Batch 2 — PMS & Build Blocker
+Batch 3 — App & Booking Modal (set-state-in-effect)
+
+src/app/api/audit-logs/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { AuditLogEntry, StaffRole } from '@/types/booking';
+import { createMySqlConnection } from '@/lib/db';
+
+const VALID_ENTITY_TYPES: AuditLogEntry['entityType'][] = [
+  'STAFF',
+  'INVENTORY',
+  'BOOKING',
+  'PROPERTY',
+  'AUTH',
+];
+
+const auditLogsStore: AuditLogEntry[] = [
+  {
+    id: 'AUD-INIT-001',
+    actorEmail: 'superadmin@abmatos.com',
+    actorRole: 'SUPER_ADMIN',
+    action: 'SYSTEM_INITIALIZED',
+    entityType: 'AUTH',
+    entityId: 'ABMATO-CORE',
+    details:
+      'Initialized Super Admin account, multi-location catalog, and audit trail.',
+    createdAt: '2026-12-12T00:00:00.000Z',
+  },
+];
+
+async function tryInsertAuditLogToMySql(entry: AuditLogEntry): Promise<void> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return;
+
+    try {
+      await conn.execute(
+        `INSERT INTO audit_logs (
+          id, actor_email, actor_role, action, entity_type, entity_id, details
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          entry.id,
+          entry.actorEmail,
+          entry.actorRole,
+          entry.action,
+          entry.entityType,
+          entry.entityId,
+          entry.details,
+        ]
+      );
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    // Fallback silently to in-memory store
+  }
+}
+
+async function tryLoadAuditLogsFromMySql(
+  entityType?: string
+): Promise<AuditLogEntry[] | null> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return null;
+
+    try {
+      const hasEntity =
+        entityType &&
+        VALID_ENTITY_TYPES.includes(entityType as AuditLogEntry['entityType']);
+
+      const [rows] = hasEntity
+        ? await conn.execute(
+            `SELECT id, actor_email, actor_role, action, entity_type, entity_id, details, created_at
+             FROM audit_logs
+             WHERE entity_type = ?
+             ORDER BY created_at DESC`,
+            [entityType]
+          )
+        : await conn.execute(
+            `SELECT id, actor_email, actor_role, action, entity_type, entity_id, details, created_at
+             FROM audit_logs
+             ORDER BY created_at DESC`
+          );
+
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+
+      return rows.map((row: any) => ({
+        id: String(row.id),
+        actorEmail: String(row.actor_email),
+        actorRole: String(row.actor_role) as StaffRole | 'SYSTEM',
+        action: String(row.action),
+        entityType: String(row.entity_type) as AuditLogEntry['entityType'],
+        entityId: String(row.entity_id),
+        details: String(row.details),
+        createdAt:
+          row.created_at instanceof Date
+            ? row.created_at.toISOString()
+            : String(row.created_at),
+      }));
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export function recordAuditLog(params: {
+  actorEmail: string;
+  actorRole: StaffRole | 'SYSTEM';
+  action: string;
+  entityType: AuditLogEntry['entityType'];
+  entityId: string;
+  details: string;
+}): AuditLogEntry {
+  const entry: AuditLogEntry = {
+    id: `AUD-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+    actorEmail: params.actorEmail,
+    actorRole: params.actorRole,
+    action: params.action,
+    entityType: params.entityType,
+    entityId: params.entityId,
+    details: params.details,
+    createdAt: new Date().toISOString(),
+  };
+  auditLogsStore.unshift(entry);
+  void tryInsertAuditLogToMySql(entry);
+  return entry;
+}
+
+export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url);
+  const entityType = searchParams.get('entityType')?.trim().toUpperCase();
+
+  const dbLogs = await tryLoadAuditLogsFromMySql(entityType);
+  const logs =
+    dbLogs && dbLogs.length > 0
+      ? dbLogs
+      : entityType &&
+        VALID_ENTITY_TYPES.includes(entityType as AuditLogEntry['entityType'])
+      ? auditLogsStore.filter((l) => l.entityType === entityType)
+      : auditLogsStore;
+
+  return NextResponse.json(
+    {
+      count: logs.length,
+      logs,
+    },
+    { status: 200 }
+  );
+}
+src/app/api/inventory/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { InventoryItem, LocationName, StaffRole } from '@/types/booking';
+import { createMySqlConnection } from '@/lib/db';
+import { hasPermission } from '@/lib/rbac';
+import { recordAuditLog } from '@/app/api/audit-logs/route';
+
+const VALID_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
+const VALID_DEPARTMENTS: InventoryItem['department'][] = [
+  'Kitchen',
+  'Bar',
+  'Housekeeping',
+  'Maintenance',
+];
+
+const inventoryStore: InventoryItem[] = [
+  {
+    id: 'INV-ABJ-001',
+    sku: 'ABM-INV-RICE-25',
+    name: 'Long-Grain Parboiled Rice (50kg Bag)',
+    department: 'Kitchen',
+    location: 'Abuja',
+    quantity: 18,
+    reorderLevel: 5,
+    unitLabel: 'bags',
+    updatedAt: '2026-12-12T00:00:00.000Z',
+  },
+  {
+    id: 'INV-OGB-001',
+    sku: 'ABM-INV-CHAP-12',
+    name: 'Signature Chapman & Bar Mixers Case',
+    department: 'Bar',
+    location: 'Ogbomoso',
+    quantity: 24,
+    reorderLevel: 8,
+    unitLabel: 'cases',
+    updatedAt: '2026-12-12T00:00:00.000Z',
+  },
+  {
+    id: 'INV-LOS-001',
+    sku: 'ABM-INV-LIN-50',
+    name: 'Luxury Cotton Bed Linen & Bath Sets',
+    department: 'Housekeeping',
+    location: 'Lagos',
+    quantity: 40,
+    reorderLevel: 12,
+    unitLabel: 'sets',
+    updatedAt: '2026-12-12T00:00:00.000Z',
+  },
+];
+
+async function tryPersistInventoryToMySql(
+  item: InventoryItem
+): Promise<boolean> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return false;
+
+    try {
+      await conn.execute(
+        `INSERT INTO inventory_items (
+          id, sku, name, department, location, quantity, reorder_level, unit_label
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          name = VALUES(name),
+          department = VALUES(department),
+          quantity = VALUES(quantity),
+          reorder_level = VALUES(reorder_level),
+          unit_label = VALUES(unit_label)`,
+        [
+          item.id,
+          item.sku,
+          item.name,
+          item.department,
+          item.location,
+          item.quantity,
+          item.reorderLevel,
+          item.unitLabel,
+        ]
+      );
+      return true;
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function tryLoadInventoryFromMySql(
+  loc?: string
+): Promise<InventoryItem[] | null> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return null;
+
+    try {
+      const hasLoc = loc && VALID_LOCATIONS.includes(loc as LocationName);
+      const [rows] = hasLoc
+        ? await conn.execute(
+            `SELECT id, sku, name, department, location, quantity, reorder_level, unit_label, updated_at
+             FROM inventory_items
+             WHERE location = ?
+             ORDER BY updated_at DESC`,
+            [loc]
+          )
+        : await conn.execute(
+            `SELECT id, sku, name, department, location, quantity, reorder_level, unit_label, updated_at
+             FROM inventory_items
+             ORDER BY updated_at DESC`
+          );
+
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+
+      return rows.map((row: any) => ({
+        id: String(row.id),
+        sku: String(row.sku),
+        name: String(row.name),
+        department: String(row.department) as InventoryItem['department'],
+        location: String(row.location) as LocationName,
+        quantity: Number(row.quantity),
+        reorderLevel: Number(row.reorder_level),
+        unitLabel: String(row.unit_label),
+        updatedAt:
+          row.updated_at instanceof Date
+            ? row.updated_at.toISOString()
+            : String(row.updated_at),
+      }));
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url);
+  const loc = searchParams.get('location')?.trim();
+
+  const dbItems = await tryLoadInventoryFromMySql(loc);
+  const items =
+    dbItems && dbItems.length > 0
+      ? dbItems
+      : loc && VALID_LOCATIONS.includes(loc as LocationName)
+      ? inventoryStore.filter((i) => i.location === loc)
+      : inventoryStore;
+
+  return NextResponse.json(
+    {
+      count: items.length,
+      items,
+    },
+    { status: 200 }
+  );
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = (await request.json()) as {
+      sku?: string;
+      name?: string;
+      department?: InventoryItem['department'];
+      location?: LocationName;
+      quantity?: number;
+      reorderLevel?: number;
+      unitLabel?: string;
+      actorEmail?: string;
+      actorRole?: StaffRole;
+    };
+
+    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
+    const actorRole = body.actorRole;
+
+    if (!hasPermission(actorRole, 'MANAGE_INVENTORY') || !actorRole) {
+      recordAuditLog({
+        actorEmail,
+        actorRole: actorRole ?? 'SYSTEM',
+        action: 'RBAC_DENIED_INVENTORY',
+        entityType: 'INVENTORY',
+        entityId: body.sku?.trim().toUpperCase() || 'INV-ITEM',
+        details: `Blocked inventory modification by role ${actorRole ?? 'NONE'}.`,
+      });
+      return NextResponse.json(
+        {
+          error:
+            'Forbidden: Sign in with an authorized staff role to update inventory.',
+        },
+        { status: 403 }
+      );
+    }
+
+    const verifiedRole: StaffRole = actorRole;
+
+    const sku = body.sku?.trim().toUpperCase() ?? '';
+    const name = body.name?.trim() ?? '';
+    const quantity = Number(body.quantity ?? 0);
+    const reorderLevel = Math.max(0, Number(body.reorderLevel ?? 5));
+    const location = body.location;
+    const department = body.department;
+
+    if (!sku || !name || !Number.isFinite(quantity) || quantity < 0) {
+      return NextResponse.json(
+        { error: 'SKU, item name, and non-negative quantity are required.' },
+        { status: 400 }
+      );
+    }
+
+    if (!location || !VALID_LOCATIONS.includes(location)) {
+      return NextResponse.json(
+        { error: 'Location must be Abuja, Lagos, or Ogbomoso.' },
+        { status: 400 }
+      );
+    }
+
+    const dept: InventoryItem['department'] =
+      department && VALID_DEPARTMENTS.includes(department)
+        ? department
+        : 'Housekeeping';
+
+    const existingIdx = inventoryStore.findIndex(
+      (i) => i.sku.toUpperCase() === sku && i.location === location
+    );
+
+    if (existingIdx >= 0) {
+      const updated: InventoryItem = {
+        ...inventoryStore[existingIdx],
+        name,
+        department: dept,
+        quantity: Math.round(quantity),
+        reorderLevel: Math.round(reorderLevel),
+        unitLabel:
+          body.unitLabel?.trim() || inventoryStore[existingIdx].unitLabel,
+        updatedAt: new Date().toISOString(),
+      };
+      const persistedToDatabase = await tryPersistInventoryToMySql(updated);
+      inventoryStore[existingIdx] = updated;
+
+      recordAuditLog({
+        actorEmail,
+        actorRole: verifiedRole,
+        action: 'INVENTORY_UPDATED',
+        entityType: 'INVENTORY',
+        entityId: updated.sku,
+        details: `Updated ${updated.name} (${updated.location}) stock to ${updated.quantity} ${updated.unitLabel}.`,
+      });
+
+      return NextResponse.json(
+        {
+          message: 'Inventory stock updated.',
+          persistedToDatabase,
+          item: updated,
+        },
+        { status: 200 }
+      );
+    }
+
+    const created: InventoryItem = {
+      id: `INV-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+      sku,
+      name,
+      department: dept,
+      location,
+      quantity: Math.round(quantity),
+      reorderLevel: Math.round(reorderLevel),
+      unitLabel: body.unitLabel?.trim() || 'units',
+      updatedAt: new Date().toISOString(),
+    };
+
+    const persistedToDatabase = await tryPersistInventoryToMySql(created);
+    inventoryStore.unshift(created);
+
+    recordAuditLog({
+      actorEmail,
+      actorRole: verifiedRole,
+      action: 'INVENTORY_ITEM_ADDED',
+      entityType: 'INVENTORY',
+      entityId: created.sku,
+      details: `Added ${created.name} (${created.quantity} ${created.unitLabel}) in ${created.location}.`,
+    });
+
+    return NextResponse.json(
+      {
+        message: 'Inventory item added.',
+        persistedToDatabase,
+        item: created,
+      },
+      { status: 201 }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid inventory payload.' },
+      { status: 400 }
+    );
+  }
+}
+src/app/api/menu-chart/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { ABMATO_SERVICE_MENU } from '@/data/properties';
+import { createMySqlConnection } from '@/lib/db';
+import { hasPermission } from '@/lib/rbac';
+import { recordAuditLog } from '@/app/api/audit-logs/route';
+import {
+  LocationName,
+  MenuChartItem,
+  ServiceDepartment,
+  StaffRole,
+} from '@/types/booking';
+
+const VALID_DEPARTMENTS: ServiceDepartment[] = [
+  'Room Service',
+  'Bar',
+  'Kitchen',
+];
+
+let menuChartStore: MenuChartItem[] = ABMATO_SERVICE_MENU.map((item) => ({
+  ...item,
+  isAvailable: true,
+  location: 'ALL',
+  updatedAt: '2026-12-12T08:00:00.000Z',
+}));
+
+function canManageMenuChart(role?: StaffRole): boolean {
+  if (!role) return false;
+  return (
+    role === 'SUPER_ADMIN' ||
+    hasPermission(role, 'MANAGE_MENU_CHART') ||
+    hasPermission(role, 'TAB_MENU_CHART') ||
+    hasPermission(role, 'MANAGE_SERVICE_REQUESTS')
+  );
+}
+
+async function ensureMenuTableExists(
+  conn: Awaited<ReturnType<typeof createMySqlConnection>>
+): Promise<void> {
+  if (!conn) return;
+  await conn.execute(`
+    CREATE TABLE IF NOT EXISTS menu_chart_items (
+      id VARCHAR(64) PRIMARY KEY,
+      department VARCHAR(32) NOT NULL,
+      name VARCHAR(160) NOT NULL,
+      price_ngn INT NOT NULL DEFAULT 0,
+      description TEXT,
+      is_available TINYINT(1) NOT NULL DEFAULT 1,
+      location VARCHAR(32) NOT NULL DEFAULT 'ALL',
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )
+  `);
+}
+
+async function tryLoadMenuFromMySql(): Promise<MenuChartItem[] | null> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return null;
+    try {
+      await ensureMenuTableExists(conn);
+      const [rows] = await conn.execute(
+        `SELECT id, department, name, price_ngn, description, is_available, location, updated_at
+         FROM menu_chart_items
+         ORDER BY department ASC, name ASC`
+      );
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+      return rows.map((row: any) => ({
+        id: String(row.id),
+        department: String(row.department) as ServiceDepartment,
+        name: String(row.name),
+        priceNGN: Math.max(0, Number(row.price_ngn) || 0),
+        description: row.description ? String(row.description) : '',
+        isAvailable: Boolean(Number(row.is_available ?? 1)),
+        location: (row.location ? String(row.location) : 'ALL') as
+          | LocationName
+          | 'ALL',
+        updatedAt:
+          row.updated_at instanceof Date
+            ? row.updated_at.toISOString()
+            : String(row.updated_at),
+      }));
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function tryUpsertMenuItemInMySql(item: MenuChartItem): Promise<boolean> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return false;
+    try {
+      await ensureMenuTableExists(conn);
+      await conn.execute(
+        `INSERT INTO menu_chart_items (
+          id, department, name, price_ngn, description, is_available, location
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          department = VALUES(department),
+          name = VALUES(name),
+          price_ngn = VALUES(price_ngn),
+          description = VALUES(description),
+          is_available = VALUES(is_available),
+          location = VALUES(location)`,
+        [
+          item.id,
+          item.department,
+          item.name,
+          item.priceNGN,
+          item.description,
+          item.isAvailable ? 1 : 0,
+          item.location ?? 'ALL',
+        ]
+      );
+      return true;
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function tryDeleteMenuItemInMySql(id: string): Promise<boolean> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return false;
+    try {
+      await ensureMenuTableExists(conn);
+      await conn.execute(`DELETE FROM menu_chart_items WHERE id = ?`, [id]);
+      return true;
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return false;
+  }
+}
+
+export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url);
+  const dept = searchParams.get('department')?.trim();
+  const loc = searchParams.get('location')?.trim();
+  const includeUnavailable = searchParams.get('includeUnavailable') === 'true';
+
+  const dbItems = await tryLoadMenuFromMySql();
+  const sourceList =
+    dbItems && dbItems.length > 0 ? dbItems : menuChartStore;
+
+  const filtered = sourceList.filter((item) => {
+    if (!includeUnavailable && !item.isAvailable) return false;
+    if (
+      dept &&
+      dept !== 'All' &&
+      VALID_DEPARTMENTS.includes(dept as ServiceDepartment) &&
+      item.department !== dept
+    ) {
+      return false;
+    }
+    if (
+      loc &&
+      loc !== 'All' &&
+      item.location &&
+      item.location !== 'ALL' &&
+      item.location !== loc
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  return NextResponse.json(
+    { count: filtered.length, items: filtered },
+    { status: 200 }
+  );
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = (await request.json()) as {
+      name?: string;
+      priceNGN?: number;
+      department?: ServiceDepartment;
+      description?: string;
+      isAvailable?: boolean;
+      location?: LocationName | 'ALL';
+      actorEmail?: string;
+      actorRole?: StaffRole;
+    };
+
+    const actorEmail = body.actorEmail?.trim() || 'admin@abmatos.com';
+    const actorRole = body.actorRole;
+
+    if (!canManageMenuChart(actorRole)) {
+      return NextResponse.json(
+        { error: 'Forbidden: Menu Chart permission required.' },
+        { status: 403 }
+      );
+    }
+
+    const name = body.name?.trim() ?? '';
+    const department = body.department;
+    const priceNGN = Math.max(0, Math.round(Number(body.priceNGN ?? 0)));
+
+    if (!name || !department || !VALID_DEPARTMENTS.includes(department)) {
+      return NextResponse.json(
+        { error: 'Menu name and valid department are required.' },
+        { status: 400 }
+      );
+    }
+
+    const created: MenuChartItem = {
+      id: `menu-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+      department,
+      name,
+      priceNGN,
+      description: body.description?.trim() ?? '',
+      isAvailable: body.isAvailable !== false,
+      location: body.location ?? 'ALL',
+      updatedAt: new Date().toISOString(),
+    };
+
+    menuChartStore = [created, ...menuChartStore];
+    const persistedToDatabase = await tryUpsertMenuItemInMySql(created);
+
+    recordAuditLog({
+      actorEmail,
+      actorRole: actorRole ?? 'ADMIN',
+      action: 'MENU_ITEM_CREATED',
+      entityType: 'PROPERTY',
+      entityId: created.id,
+      details: `Created menu "${created.name}" (${created.department}) at NGN ${created.priceNGN}.`,
+    });
+
+    return NextResponse.json(
+      { persistedToDatabase, item: created },
+      { status: 201 }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid menu item payload.' },
+      { status: 400 }
+    );
+  }
+}
+
+export async function PATCH(request: NextRequest) {
+  try {
+    const body = (await request.json()) as {
+      id?: string;
+      name?: string;
+      priceNGN?: number;
+      department?: ServiceDepartment;
+      description?: string;
+      isAvailable?: boolean;
+      location?: LocationName | 'ALL';
+      actorEmail?: string;
+      actorRole?: StaffRole;
+    };
+
+    const actorEmail = body.actorEmail?.trim() || 'admin@abmatos.com';
+    const actorRole = body.actorRole;
+
+    if (!canManageMenuChart(actorRole)) {
+      return NextResponse.json(
+        { error: 'Forbidden: Menu Chart permission required.' },
+        { status: 403 }
+      );
+    }
+
+    const id = body.id?.trim() ?? '';
+    if (!id) {
+      return NextResponse.json(
+        { error: 'Menu item id is required.' },
+        { status: 400 }
+      );
+    }
+
+    const existing = menuChartStore.find((m) => m.id === id);
+    if (!existing) {
+      return NextResponse.json(
+        { error: 'Menu item not found.' },
+        { status: 404 }
+      );
+    }
+
+    const updated: MenuChartItem = {
+      ...existing,
+      name: body.name?.trim() || existing.name,
+      priceNGN:
+        typeof body.priceNGN === 'number' && Number.isFinite(body.priceNGN)
+          ? Math.max(0, Math.round(body.priceNGN))
+          : existing.priceNGN,
+      department:
+        body.department && VALID_DEPARTMENTS.includes(body.department)
+          ? body.department
+          : existing.department,
+      description:
+        typeof body.description === 'string'
+          ? body.description.trim()
+          : existing.description,
+      isAvailable:
+        typeof body.isAvailable === 'boolean'
+          ? body.isAvailable
+          : existing.isAvailable,
+      location: body.location ?? existing.location ?? 'ALL',
+      updatedAt: new Date().toISOString(),
+    };
+
+    menuChartStore = menuChartStore.map((m) => (m.id === id ? updated : m));
+    const persistedToDatabase = await tryUpsertMenuItemInMySql(updated);
+
+    recordAuditLog({
+      actorEmail,
+      actorRole: actorRole ?? 'ADMIN',
+      action: 'MENU_ITEM_UPDATED',
+      entityType: 'PROPERTY',
+      entityId: updated.id,
+      details: `Updated menu "${updated.name}" (${updated.department}) — Price: NGN ${updated.priceNGN}, Available: ${updated.isAvailable}.`,
+    });
+
+    return NextResponse.json(
+      { persistedToDatabase, item: updated },
+      { status: 200 }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid menu update payload.' },
+      { status: 400 }
+    );
+  }
+}
+
+export async function DELETE(request: NextRequest) {
+  try {
+    const { searchParams } = new URL(request.url);
+    let id = searchParams.get('id')?.trim() ?? '';
+    let actorEmail = 'admin@abmatos.com';
+    let actorRole: StaffRole | undefined;
+
+    if (!id) {
+      const body = (await request.json().catch(() => ({}))) as {
+        id?: string;
+        actorEmail?: string;
+        actorRole?: StaffRole;
+      };
+      id = body.id?.trim() ?? '';
+      actorEmail = body.actorEmail?.trim() || actorEmail;
+      actorRole = body.actorRole;
+    }
+
+    if (!canManageMenuChart(actorRole)) {
+      return NextResponse.json(
+        { error: 'Forbidden: Menu Chart permission required.' },
+        { status: 403 }
+      );
+    }
+
+    if (!id) {
+      return NextResponse.json(
+        { error: 'Menu item id is required.' },
+        { status: 400 }
+      );
+    }
+
+    const target = menuChartStore.find((m) => m.id === id);
+    menuChartStore = menuChartStore.filter((m) => m.id !== id);
+    const persistedToDatabase = await tryDeleteMenuItemInMySql(id);
+
+    recordAuditLog({
+      actorEmail,
+      actorRole: actorRole ?? 'ADMIN',
+      action: 'MENU_ITEM_DELETED',
+      entityType: 'PROPERTY',
+      entityId: id,
+      details: `Deleted menu item ${target ? `"${target.name}"` : id}.`,
+    });
+
+    return NextResponse.json(
+      { deleted: true, id, persistedToDatabase },
+      { status: 200 }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid delete request.' },
+      { status: 400 }
+    );
+  }
+}
+src/app/api/messages/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { createMySqlConnection } from '@/lib/db';
+import { LocationName, StaffRole } from '@/types/booking';
+
+export interface InternalMessageRecord {
+  id: string;
+  senderEmail: string;
+  senderName: string;
+  senderRole: StaffRole | 'SYSTEM';
+  recipientEmail: string;
+  location: LocationName | 'ALL';
+  subject: string;
+  body: string;
+  createdAt: string;
+}
+
+let messageSeq = 1;
+const messagesStore: InternalMessageRecord[] = [];
+
+async function tryInsertMessageToMySql(
+  msg: InternalMessageRecord
+): Promise<void> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return;
+    try {
+      await conn.execute(
+        `INSERT INTO internal_messages (
+          id, sender_email, sender_name, sender_role, recipient_email, location, subject, body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          msg.id,
+          msg.senderEmail,
+          msg.senderName,
+          msg.senderRole,
+          msg.recipientEmail,
+          msg.location,
+          msg.subject,
+          msg.body,
+        ]
+      );
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    // Keep in-memory store fallback
+  }
+}
+
+async function tryLoadMessagesFromMySql(): Promise<
+  InternalMessageRecord[] | null
+> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return null;
+    try {
+      const [rows] = await conn.execute(
+        `SELECT id, sender_email, sender_name, sender_role, recipient_email, location, subject, body, created_at
+         FROM internal_messages
+         ORDER BY created_at DESC`
+      );
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+      return rows.map((row: any) => ({
+        id: String(row.id),
+        senderEmail: String(row.sender_email),
+        senderName: String(row.sender_name),
+        senderRole: String(row.sender_role) as StaffRole | 'SYSTEM',
+        recipientEmail: String(row.recipient_email),
+        location: String(row.location) as LocationName | 'ALL',
+        subject: String(row.subject),
+        body: String(row.body),
+        createdAt:
+          row.created_at instanceof Date
+            ? row.created_at.toISOString()
+            : String(row.created_at),
+      }));
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url);
+  const userFilter = searchParams.get('user')?.trim().toLowerCase() ?? '';
+  const locationFilter = searchParams.get('location')?.trim() ?? '';
+
+  const dbMessages = await tryLoadMessagesFromMySql();
+  const baseList =
+    dbMessages && dbMessages.length > 0 ? dbMessages : messagesStore;
+
+  const filtered = baseList.filter((m) => {
+    if (
+      locationFilter &&
+      locationFilter !== 'All' &&
+      m.location !== 'ALL' &&
+      m.location !== locationFilter
+    ) {
+      return false;
+    }
+    if (userFilter && userFilter !== 'all') {
+      const matchesSender = m.senderEmail.toLowerCase().includes(userFilter);
+      const matchesRecipient =
+        m.recipientEmail.toLowerCase().includes(userFilter) ||
+        m.recipientEmail.toUpperCase() === 'ALL_STAFF';
+      if (!matchesSender && !matchesRecipient) return false;
+    }
+    return true;
+  });
+
+  return NextResponse.json(
+    { count: filtered.length, messages: filtered },
+    { status: 200 }
+  );
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = (await request.json()) as {
+      senderEmail?: string;
+      senderName?: string;
+      senderRole?: StaffRole;
+      recipientEmail?: string;
+      location?: LocationName | 'ALL';
+      subject?: string;
+      body?: string;
+    };
+
+    const senderEmail = body.senderEmail?.trim() ?? '';
+    const senderName = body.senderName?.trim() ?? senderEmail;
+    const senderRole = body.senderRole ?? 'RECEPTIONIST';
+    const recipientEmail = body.recipientEmail?.trim() || 'ALL_STAFF';
+    const location = body.location || 'ALL';
+    const subject = body.subject?.trim() || 'Internal Message';
+    const messageBody = body.body?.trim() ?? '';
+
+    if (!senderEmail) {
+      return NextResponse.json(
+        { error: 'Sender email is required to send an internal message.' },
+        { status: 400 }
+      );
+    }
+
+    if (!messageBody) {
+      return NextResponse.json(
+        { error: 'Message content cannot be empty.' },
+        { status: 400 }
+      );
+    }
+
+    messageSeq += 1;
+    const record: InternalMessageRecord = {
+      id: `MSG-${messageSeq}`,
+      senderEmail,
+      senderName,
+      senderRole,
+      recipientEmail,
+      location,
+      subject,
+      body: messageBody,
+      createdAt: new Date().toISOString(),
+    };
+
+    messagesStore.unshift(record);
+    await tryInsertMessageToMySql(record);
+
+    return NextResponse.json({ message: record }, { status: 201 });
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid internal message payload.' },
+      { status: 400 }
+    );
+  }
+}
+src/app/api/properties/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { ABMATO_LOCATIONS, ABMATO_PROPERTIES } from '@/data/properties';
+import {
+  LocationName,
+  PropertyCategory,
+  PropertyUnit,
+  StaffRole,
+} from '@/types/booking';
+import { createMySqlConnection } from '@/lib/db';
+import { hasPermission } from '@/lib/rbac';
+import { recordAuditLog } from '@/app/api/audit-logs/route';
+
+const VALID_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
+const VALID_CATEGORIES: PropertyCategory[] = [
+  'Hotel Suite',
+  'Vacation Villa',
+  'Penthouse Apartment',
+  'Beachfront Residence',
+];
+
+const runtimeCatalog: PropertyUnit[] = [...ABMATO_PROPERTIES];
+
+interface UpsertPropertyUnitBody {
+  id?: string;
+  location?: LocationName;
+  apartmentName?: string;
+  name?: string;
+  unitCode?: string;
+  category?: PropertyCategory;
+  maxGuests?: number;
+  bedrooms?: number;
+  bathrooms?: number;
+  sizeSqm?: number;
+  bedType?: string;
+  nightlyRateNGN?: number;
+  cleaningFeeNGN?: number;
+  description?: string;
+  actorEmail?: string;
+  actorRole?: StaffRole;
+}
+
+async function tryPersistUnitToMySql(unit: PropertyUnit): Promise<boolean> {
+  try {
+    const connection = await createMySqlConnection();
+    if (!connection) {
+      return false;
+    }
+
+    try {
+      await connection.execute(
+        `INSERT INTO property_units (
+          id, property_id, unit_code, name, category, max_guests, bedrooms,
+          bathrooms, size_sqm, bed_type, nightly_rate_ngn, cleaning_fee_ngn,
+          service_fee_rate, rating, review_count, is_instant_book, hero_image, description
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          name = VALUES(name),
+          category = VALUES(category),
+          nightly_rate_ngn = VALUES(nightly_rate_ngn),
+          cleaning_fee_ngn = VALUES(cleaning_fee_ngn),
+          description = VALUES(description)`,
+        [
+          unit.id,
+          unit.propertyId,
+          unit.unitCode,
+          unit.name,
+          unit.category,
+          unit.maxGuests,
+          unit.bedrooms,
+          unit.bathrooms,
+          unit.sizeSqm,
+          unit.bedType,
+          unit.nightlyRateNGN,
+          unit.cleaningFeeNGN,
+          unit.serviceFeeRate,
+          unit.rating,
+          unit.reviewCount,
+          unit.isInstantBook ? 1 : 0,
+          unit.heroImage,
+          unit.description,
+        ]
+      );
+      return true;
+    } finally {
+      await connection.end();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function tryDeleteUnitFromMySql(id: string): Promise<boolean> {
+  try {
+    const connection = await createMySqlConnection();
+    if (!connection) {
+      return false;
+    }
+
+    try {
+      await connection.execute(`DELETE FROM property_units WHERE id = ?`, [
+        id,
+      ]);
+      return true;
+    } finally {
+      await connection.end();
+    }
+  } catch {
+    return false;
+  }
+}
+
+function inferLocationFromRow(
+  row: Record<string, unknown>,
+  unitCode: string
+): LocationName {
+  const upperCode = unitCode.toUpperCase();
+  if (upperCode.includes('-ABJ-')) return 'Abuja';
+  if (upperCode.includes('-LOS-')) return 'Lagos';
+  if (upperCode.includes('-OGB-')) return 'Ogbomoso';
+
+  const propId = String(row.property_id ?? '').toLowerCase();
+  if (propId.includes('lagos')) return 'Lagos';
+  if (propId.includes('ogbomoso')) return 'Ogbomoso';
+  return 'Abuja';
+}
+
+async function tryLoadUnitsFromMySql(
+  locationParam?: string
+): Promise<PropertyUnit[] | null> {
+  try {
+    const connection = await createMySqlConnection();
+    if (!connection) {
+      return null;
+    }
+
+    try {
+      const [rows] = await connection.execute(
+        `SELECT id, property_id, apartment_name, unit_code, name, category,
+                max_guests, bedrooms, bathrooms, size_sqm, bed_type,
+                nightly_rate_ngn, cleaning_fee_ngn, service_fee_rate,
+                rating, review_count, is_instant_book, hero_image, description
+         FROM property_units
+         ORDER BY updated_at DESC`
+      );
+
+      if (!Array.isArray(rows) || rows.length === 0) {
+        return null;
+      }
+
+      const mapped: PropertyUnit[] = rows.map(
+        (row: any) => {
+          const unitCode = String(row.unit_code);
+          const location = inferLocationFromRow(row, unitCode);
+          const locSpec = ABMATO_LOCATIONS.find((l) => l.id === location);
+          const heroImage = String(row.hero_image || '/img/room/room-1.jpg');
+          const name = String(row.name);
+
+          return {
+            id: String(row.id),
+            propertyId: String(row.property_id),
+            location,
+            apartmentName: row.apartment_name
+              ? String(row.apartment_name)
+              : `Abmato ${location}`,
+            name,
+            unitCode,
+            category: String(row.category) as PropertyCategory,
+            city: locSpec?.cityLabel ?? location,
+            country: 'Nigeria',
+            maxGuests: Number(row.max_guests ?? 2),
+            bedrooms: Number(row.bedrooms ?? 1),
+            bathrooms: Number(row.bathrooms ?? 1),
+            sizeSqm: Number(row.size_sqm ?? 55),
+            bedType: String(row.bed_type || 'King Bed'),
+            nightlyRateNGN: Number(row.nightly_rate_ngn),
+            cleaningFeeNGN: Number(row.cleaning_fee_ngn ?? 15000),
+            serviceFeeRate: Number(row.service_fee_rate ?? 0.1),
+            rating: Number(row.rating ?? 4.9),
+            reviewCount: Number(row.review_count ?? 12),
+            isInstantBook: Boolean(row.is_instant_book ?? 1),
+            heroImage,
+            gallery: [heroImage, '/img/room/room-details.jpg'],
+            highlights: [
+              `Location: ${location}`,
+              '24/7 Power & Concierge',
+              'Instant Booking',
+            ],
+            amenities: [
+              'Free Wi-Fi',
+              'Smart TV',
+              'Air Conditioning',
+              '24/7 Security',
+            ],
+            description: row.description
+              ? String(row.description)
+              : `${name} in ${location} under Abmato Vacation Home.`,
+            blockedDateRanges: [],
+          };
+        }
+      );
+
+      if (
+        locationParam &&
+        VALID_LOCATIONS.includes(locationParam as LocationName)
+      ) {
+        return mapped.filter((u) => u.location === locationParam);
+      }
+
+      return mapped;
+    } finally {
+      await connection.end();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url);
+  const locationParam = searchParams.get('location')?.trim();
+
+  const dbUnits = await tryLoadUnitsFromMySql(locationParam);
+  const filtered =
+    dbUnits && dbUnits.length > 0
+      ? dbUnits
+      : locationParam && VALID_LOCATIONS.includes(locationParam as LocationName)
+      ? runtimeCatalog.filter((u) => u.location === locationParam)
+      : runtimeCatalog;
+
+  return NextResponse.json(
+    {
+      locations: ABMATO_LOCATIONS,
+      count: filtered.length,
+      units: filtered,
+    },
+    { status: 200 }
+  );
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = (await request.json()) as UpsertPropertyUnitBody;
+
+    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
+    const actorRole = body.actorRole;
+
+    if (!hasPermission(actorRole, 'MANAGE_PROPERTIES') || !actorRole) {
+      recordAuditLog({
+        actorEmail,
+        actorRole: actorRole ?? 'SYSTEM',
+        action: 'RBAC_DENIED_MANAGE_PROPERTIES',
+        entityType: 'PROPERTY',
+        entityId: body.unitCode?.trim().toUpperCase() || 'UNIT',
+        details: `Blocked property/rate update attempt by role ${actorRole ?? 'NONE'}.`,
+      });
+      return NextResponse.json(
+        {
+          error:
+            'Forbidden: Only SUPER_ADMIN or ADMIN accounts can add or update rooms/rates.',
+        },
+        { status: 403 }
+      );
+    }
+
+    const verifiedRole: StaffRole = actorRole;
+
+    const location = body.location;
+    if (!location || !VALID_LOCATIONS.includes(location)) {
+      return NextResponse.json(
+        { error: 'Location must be Abuja, Lagos, or Ogbomoso.' },
+        { status: 400 }
+      );
+    }
+
+    const name = body.name?.trim() ?? '';
+    const unitCode = body.unitCode?.trim().toUpperCase() ?? '';
+    const nightlyRateNGN = Number(body.nightlyRateNGN ?? 0);
+
+    if (
+      !name ||
+      !unitCode ||
+      !Number.isFinite(nightlyRateNGN) ||
+      nightlyRateNGN <= 0
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            'Room/apartment name, unit code, and positive NGN nightly rate are required.',
+        },
+        { status: 400 }
+      );
+    }
+
+    const category: PropertyCategory =
+      body.category && VALID_CATEGORIES.includes(body.category)
+        ? body.category
+        : 'Hotel Suite';
+
+    const existingIndex = runtimeCatalog.findIndex(
+      (u) =>
+        (body.id && u.id === body.id) ||
+        (u.location === location && u.unitCode.toUpperCase() === unitCode)
+    );
+
+    if (existingIndex >= 0) {
+      const current = runtimeCatalog[existingIndex];
+      const updated: PropertyUnit = {
+        ...current,
+        name,
+        unitCode,
+        category,
+        apartmentName: body.apartmentName?.trim() || current.apartmentName,
+        nightlyRateNGN: Math.round(nightlyRateNGN),
+        cleaningFeeNGN:
+          body.cleaningFeeNGN !== undefined && Number(body.cleaningFeeNGN) >= 0
+            ? Math.round(Number(body.cleaningFeeNGN))
+            : current.cleaningFeeNGN,
+        maxGuests:
+          body.maxGuests && Number(body.maxGuests) > 0
+            ? Number(body.maxGuests)
+            : current.maxGuests,
+        bedrooms:
+          body.bedrooms && Number(body.bedrooms) > 0
+            ? Number(body.bedrooms)
+            : current.bedrooms,
+        bathrooms:
+          body.bathrooms && Number(body.bathrooms) > 0
+            ? Number(body.bathrooms)
+            : current.bathrooms,
+        description: body.description?.trim() || current.description,
+      };
+
+      const persistedToDatabase = await tryPersistUnitToMySql(updated);
+      runtimeCatalog[existingIndex] = updated;
+
+      recordAuditLog({
+        actorEmail,
+        actorRole: verifiedRole,
+        action: 'PROPERTY_UNIT_UPDATED',
+        entityType: 'PROPERTY',
+        entityId: updated.unitCode,
+        details: `Updated ${updated.name} (${updated.location}) nightly rate to ₦${updated.nightlyRateNGN.toLocaleString()}.`,
+      });
+
+      return NextResponse.json(
+        {
+          message: 'Room/apartment updated.',
+          persistedToDatabase,
+          unit: updated,
+        },
+        { status: 200 }
+      );
+    }
+
+    const locSpec = ABMATO_LOCATIONS.find((l) => l.id === location);
+    const newUnit: PropertyUnit = {
+      id: `abmato-${location.toLowerCase()}-${unitCode.toLowerCase()}-${Date.now()}`,
+      propertyId: `abmato-loc-${location.toLowerCase()}`,
+      location,
+      apartmentName: body.apartmentName?.trim() || `Abmato ${location}`,
+      name,
+      unitCode,
+      category,
+      city: locSpec?.cityLabel ?? location,
+      country: 'Nigeria',
+      maxGuests:
+        body.maxGuests && Number(body.maxGuests) > 0
+          ? Number(body.maxGuests)
+          : 2,
+      bedrooms:
+        body.bedrooms && Number(body.bedrooms) > 0
+          ? Number(body.bedrooms)
+          : 1,
+      bathrooms:
+        body.bathrooms && Number(body.bathrooms) > 0
+          ? Number(body.bathrooms)
+          : 1,
+      sizeSqm:
+        body.sizeSqm && Number(body.sizeSqm) > 0 ? Number(body.sizeSqm) : 55,
+      bedType: body.bedType?.trim() || 'King Bed',
+      nightlyRateNGN: Math.round(nightlyRateNGN),
+      cleaningFeeNGN:
+        body.cleaningFeeNGN !== undefined && Number(body.cleaningFeeNGN) >= 0
+          ? Math.round(Number(body.cleaningFeeNGN))
+          : 20000,
+      serviceFeeRate: 0.1,
+      rating: 4.9,
+      reviewCount: 12,
+      isInstantBook: true,
+      heroImage: '/img/room/room-1.jpg',
+      gallery: [
+        '/img/room/room-1.jpg',
+        '/img/room/room-2.jpg',
+        '/img/room/room-details.jpg',
+      ],
+      highlights: [
+        `Location: ${location}`,
+        '24/7 Power & Concierge',
+        'Instant Booking',
+      ],
+      amenities: [
+        'Free Wi-Fi',
+        'Smart TV',
+        'Air Conditioning',
+        '24/7 Security',
+      ],
+      description:
+        body.description?.trim() ||
+        `${name} in ${location} under Abmato Vacation Home.`,
+      blockedDateRanges: [],
+    };
+
+    const persistedToDatabase = await tryPersistUnitToMySql(newUnit);
+    runtimeCatalog.unshift(newUnit);
+
+    recordAuditLog({
+      actorEmail,
+      actorRole: verifiedRole,
+      action: 'PROPERTY_UNIT_CREATED',
+      entityType: 'PROPERTY',
+      entityId: newUnit.unitCode,
+      details: `Added ${newUnit.name} (${newUnit.unitCode}) in ${newUnit.location} at ₦${newUnit.nightlyRateNGN.toLocaleString()}/night.`,
+    });
+
+    return NextResponse.json(
+      {
+        message: 'New room/apartment added.',
+        persistedToDatabase,
+        unit: newUnit,
+      },
+      { status: 201 }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid room/apartment payload.' },
+      { status: 400 }
+    );
+  }
+}
+
+export async function DELETE(request: NextRequest) {
+  try {
+    const { searchParams } = new URL(request.url);
+    const idParam = searchParams.get('id')?.trim() || '';
+
+    let body: {
+      id?: string;
+      unitCode?: string;
+      location?: LocationName;
+      actorEmail?: string;
+      actorRole?: StaffRole;
+    } = {};
+
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      // Query param may be provided without a JSON body
+    }
+
+    const targetId = idParam || body.id?.trim() || '';
+    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
+    const actorRole = body.actorRole;
+
+    if (!hasPermission(actorRole, 'MANAGE_PROPERTIES') || !actorRole) {
+      return NextResponse.json(
+        {
+          error:
+            'Forbidden: Only SUPER_ADMIN or ADMIN accounts can remove rooms/units.',
+        },
+        { status: 403 }
+      );
+    }
+
+    if (!targetId) {
+      return NextResponse.json(
+        { error: 'Room/unit id is required.' },
+        { status: 400 }
+      );
+    }
+
+    const idx = runtimeCatalog.findIndex((u) => u.id === targetId);
+    const removedUnit = idx >= 0 ? runtimeCatalog[idx] : null;
+    if (idx >= 0) {
+      runtimeCatalog.splice(idx, 1);
+    }
+
+    const deletedFromDb = await tryDeleteUnitFromMySql(targetId);
+
+    recordAuditLog({
+      actorEmail,
+      actorRole,
+      action: 'PROPERTY_UNIT_DELETED',
+      entityType: 'PROPERTY',
+      entityId: removedUnit?.unitCode || targetId,
+      details: `Removed unit ${removedUnit?.name || targetId} (${
+        removedUnit?.location || body.location || 'Catalog'
+      }).`,
+    });
+
+    return NextResponse.json(
+      {
+        message: 'Room/unit removed.',
+        deletedFromDb,
+        id: targetId,
+      },
+      { status: 200 }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: 'Unable to remove room/unit.' },
+      { status: 400 }
+    );
+  }
+}
+src/app/api/service-requests/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  HospitalityServiceRequest,
+  LocationName,
+  MenuPaymentMode,
+  ServiceDepartment,
+  StaffRole,
+} from '@/types/booking';
+import { createMySqlConnection } from '@/lib/db';
+import { hasPermission } from '@/lib/rbac';
+import { recordAuditLog } from '@/app/api/audit-logs/route';
+import { addServiceChargeToBooking } from '@/app/api/bookings/[reference]/route';
+
+const VALID_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
+const VALID_DEPARTMENTS: ServiceDepartment[] = [
+  'Room Service',
+  'Bar',
+  'Kitchen',
+];
+
+const serviceRequestsStore: HospitalityServiceRequest[] = [
+  {
+    requestId: 'SRV-2026-8401',
+    location: 'Ogbomoso',
+    roomOrApartment: 'Abmato Ogbomoso — Room 104',
+    guestName: 'Adebayo Kunle',
+    department: 'Kitchen',
+    itemsSummary: '1x Abmato Smoky Jollof & Grilled Chicken Platter',
+    estimatedTotalNGN: 12500,
+    paymentMode: 'BILL_TO_ROOM',
+    billedToGuestBill: true,
+    notifiedDepartments: ['Kitchen', 'Frontdesk'],
+    notes: 'Extra plantain please',
+    status: 'PREPARING',
+    createdAt: '2026-12-12T08:15:00.000Z',
+  },
+  {
+    requestId: 'SRV-2026-8402',
+    location: 'Abuja',
+    roomOrApartment: 'Abmato Abuja — Lagos Apartment',
+    guestName: 'Chidinma Okafor',
+    department: 'Bar',
+    itemsSummary: '1x Signature Abmato Classic Chapman Pitcher',
+    estimatedTotalNGN: 7500,
+    paymentMode: 'PAID_UPFRONT',
+    billedToGuestBill: false,
+    notifiedDepartments: ['Kitchen', 'Frontdesk'],
+    status: 'RECEIVED',
+    createdAt: '2026-12-12T08:30:00.000Z',
+  },
+];
+
+async function notifyKitchenAndFrontdeskInMySql(params: {
+  requestId: string;
+  location: LocationName;
+  roomOrApartment: string;
+  guestName: string;
+  department: ServiceDepartment;
+  itemsSummary: string;
+  estimatedTotalNGN: number;
+  paymentMode: MenuPaymentMode;
+  billedToGuestBill: boolean;
+  paymentReference?: string;
+}): Promise<void> {
+  const payLabel =
+    params.paymentMode === 'PAID_UPFRONT'
+      ? `PAID DURING REQUEST${
+          params.paymentReference ? ` (Ref: ${params.paymentReference})` : ''
+        } — Do NOT add to guest bill`
+      : params.estimatedTotalNGN > 0
+      ? `ADDED TO GUEST BILL (NGN ${params.estimatedTotalNGN.toLocaleString()})`
+      : 'COMPLIMENTARY';
+
+  const alertBody = `[KITCHEN & FRONTDESK ALERT • ${params.requestId}] ${params.department} request for ${params.guestName} (${params.roomOrApartment}) at ${params.location}: ${params.itemsSummary}. Billing: ${payLabel}.`;
+
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return;
+    try {
+      await conn.execute(
+        `INSERT INTO internal_messages (
+          id, sender_email, sender_name, sender_role, recipient_email, location, subject, body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          `ALERT-${params.requestId}`,
+          'system@abmatos.com',
+          'Guest Menu Dispatch (Kitchen & Frontdesk)',
+          'SYSTEM',
+          'ALL_STAFF',
+          params.location,
+          `Kitchen & Frontdesk Alert: ${params.department} — ${params.roomOrApartment}`,
+          alertBody,
+        ]
+      );
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    // Keep non-blocking
+  }
+}
+
+async function tryPersistNewServiceRequestToMySql(
+  req: HospitalityServiceRequest
+): Promise<boolean> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return false;
+
+    try {
+      await conn.execute(
+        `INSERT INTO service_requests (
+          request_id, location, room_or_apartment, booking_reference,
+          guest_name, department, items_summary, estimated_total_ngn,
+          payment_mode, billed_to_guest_bill, payment_reference, notes, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          req.requestId,
+          req.location,
+          req.roomOrApartment,
+          req.bookingReference ?? null,
+          req.guestName,
+          req.department,
+          req.itemsSummary,
+          req.estimatedTotalNGN,
+          req.paymentMode ?? 'BILL_TO_ROOM',
+          req.billedToGuestBill ? 1 : 0,
+          req.paymentReference ?? null,
+          req.notes ?? null,
+          req.status,
+        ]
+      );
+      return true;
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function tryUpdateServiceStatusInMySql(
+  requestId: string,
+  status: HospitalityServiceRequest['status']
+): Promise<boolean> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return false;
+
+    try {
+      await conn.execute(
+        `UPDATE service_requests SET status = ? WHERE request_id = ?`,
+        [status, requestId]
+      );
+      return true;
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function tryLoadServiceRequestsFromMySql(
+  loc?: string,
+  dept?: string
+): Promise<HospitalityServiceRequest[] | null> {
+  try {
+    const conn = await createMySqlConnection();
+    if (!conn) return null;
+
+    try {
+      const conditions: string[] = [];
+      const params: string[] = [];
+
+      if (loc && VALID_LOCATIONS.includes(loc as LocationName)) {
+        conditions.push('location = ?');
+        params.push(loc);
+      }
+
+      if (dept && VALID_DEPARTMENTS.includes(dept as ServiceDepartment)) {
+        conditions.push('department = ?');
+        params.push(dept);
+      }
+
+      const whereClause =
+        conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+      const [rows] = await conn.execute(
+        `SELECT request_id, location, room_or_apartment, booking_reference,
+                guest_name, department, items_summary, estimated_total_ngn,
+                payment_mode, billed_to_guest_bill, payment_reference,
+                notes, status, created_at
+         FROM service_requests
+         ${whereClause}
+         ORDER BY created_at DESC`,
+        params
+      );
+
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+
+      return rows.map((row: any) => {
+        const paymentMode = (
+          row.payment_mode ? String(row.payment_mode) : 'BILL_TO_ROOM'
+        ) as MenuPaymentMode;
+        const billedToGuestBill =
+          row.billed_to_guest_bill !== undefined &&
+          row.billed_to_guest_bill !== null
+            ? Boolean(Number(row.billed_to_guest_bill))
+            : paymentMode !== 'PAID_UPFRONT';
+
+        return {
+          requestId: String(row.request_id),
+          location: String(row.location) as LocationName,
+          roomOrApartment: String(row.room_or_apartment),
+          bookingReference: row.booking_reference
+            ? String(row.booking_reference)
+            : undefined,
+          guestName: String(row.guest_name),
+          department: String(row.department) as ServiceDepartment,
+          itemsSummary: String(row.items_summary),
+          estimatedTotalNGN: Number(row.estimated_total_ngn),
+          paymentMode,
+          billedToGuestBill,
+          paymentReference: row.payment_reference
+            ? String(row.payment_reference)
+            : undefined,
+          notifiedDepartments: ['Kitchen', 'Frontdesk'],
+          notes: row.notes ? String(row.notes) : undefined,
+          status: String(row.status) as HospitalityServiceRequest['status'],
+          createdAt:
+            row.created_at instanceof Date
+              ? row.created_at.toISOString()
+              : String(row.created_at),
+        };
+      });
+    } finally {
+      await conn.end();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url);
+  const loc = searchParams.get('location')?.trim();
+  const dept = searchParams.get('department')?.trim();
+
+  const dbRequests = await tryLoadServiceRequestsFromMySql(loc, dept);
+  const filtered =
+    dbRequests && dbRequests.length > 0
+      ? dbRequests
+      : serviceRequestsStore.filter((item) => {
+          if (
+            loc &&
+            VALID_LOCATIONS.includes(loc as LocationName) &&
+            item.location !== loc
+          ) {
+            return false;
+          }
+          if (
+            dept &&
+            VALID_DEPARTMENTS.includes(dept as ServiceDepartment) &&
+            item.department !== dept
+          ) {
+            return false;
+          }
+          return true;
+        });
+
+  return NextResponse.json(
+    {
+      count: filtered.length,
+      requests: filtered,
+    },
+    { status: 200 }
+  );
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = (await request.json()) as {
+      location?: LocationName;
+      roomOrApartment?: string;
+      bookingReference?: string;
+      guestName?: string;
+      department?: ServiceDepartment;
+      itemsSummary?: string;
+      estimatedTotalNGN?: number;
+      paymentMode?: MenuPaymentMode;
+      paymentReference?: string;
+      notes?: string;
+    };
+
+    const location = body.location;
+    const department = body.department;
+
+    if (!location || !VALID_LOCATIONS.includes(location)) {
+      return NextResponse.json(
+        { error: 'Location must be Abuja, Lagos, or Ogbomoso.' },
+        { status: 400 }
+      );
+    }
+
+    if (!department || !VALID_DEPARTMENTS.includes(department)) {
+      return NextResponse.json(
+        { error: 'Department must be Room Service, Bar, or Kitchen.' },
+        { status: 400 }
+      );
+    }
+
+    const roomOrApartment = body.roomOrApartment?.trim() ?? '';
+    const bookingReference = body.bookingReference?.trim().toUpperCase() || '';
+    const guestName = body.guestName?.trim() ?? '';
+    const itemsSummary = body.itemsSummary?.trim() ?? '';
+
+    if (!roomOrApartment || !guestName || !itemsSummary) {
+      return NextResponse.json(
+        {
+          error:
+            'Room/Apartment, guest name, and selected items or request details are required.',
+        },
+        { status: 400 }
+      );
+    }
+
+    const amountNGN = Math.max(
+      0,
+      Math.round(Number(body.estimatedTotalNGN ?? 0))
+    );
+    const paymentMode: MenuPaymentMode =
+      body.paymentMode === 'PAID_UPFRONT' ? 'PAID_UPFRONT' : 'BILL_TO_ROOM';
+    const billedToGuestBill = paymentMode === 'BILL_TO_ROOM' && amountNGN > 0;
+
+    const created: HospitalityServiceRequest = {
+      requestId: `SRV-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+      location,
+      roomOrApartment,
+      bookingReference: bookingReference || undefined,
+      guestName,
+      department,
+      itemsSummary,
+      estimatedTotalNGN: amountNGN,
+      paymentMode,
+      billedToGuestBill,
+      paymentReference: body.paymentReference?.trim() || undefined,
+      notifiedDepartments: ['Kitchen', 'Frontdesk'],
+      notes: body.notes?.trim() || undefined,
+      status: 'RECEIVED',
+      createdAt: new Date().toISOString(),
+    };
+
+    if (billedToGuestBill && bookingReference) {
+      await addServiceChargeToBooking(bookingReference, {
+        requestId: created.requestId,
+        department,
+        itemsSummary,
+        amountNGN,
+        paymentMode: 'BILL_TO_ROOM',
+        createdAt: created.createdAt,
+      });
+    }
+
+    const persistedToDatabase = await tryPersistNewServiceRequestToMySql(created);
+    await notifyKitchenAndFrontdeskInMySql({
+      requestId: created.requestId,
+      location,
+      roomOrApartment,
+      guestName,
+      department,
+      itemsSummary,
+      estimatedTotalNGN: amountNGN,
+      paymentMode,
+      billedToGuestBill,
+      paymentReference: created.paymentReference,
+    });
+
+    serviceRequestsStore.unshift(created);
+
+    recordAuditLog({
+      actorEmail: guestName,
+      actorRole: 'SYSTEM',
+      action: 'SERVICE_REQUEST_CREATED',
+      entityType: 'BOOKING',
+      entityId: created.requestId,
+      details: `${department} request at ${location} (${roomOrApartment}) for ${guestName}: ${itemsSummary} [NGN ${amountNGN}, ${
+        paymentMode === 'PAID_UPFRONT'
+          ? 'PAID_UPFRONT - Not added to bill'
+          : 'BILL_TO_ROOM - Added to guest bill'
+      }]. Notified Kitchen & Frontdesk.`,
+    });
+
+    return NextResponse.json(
+      {
+        message: `${department} request submitted and sent to Kitchen & Frontdesk.`,
+        persistedToDatabase,
+        notifiedDepartments: ['Kitchen', 'Frontdesk'],
+        billedToGuestBill,
+        request: created,
+      },
+      { status: 201 }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid service request payload.' },
+      { status: 400 }
+    );
+  }
+}
+
+export async function PATCH(request: NextRequest) {
+  try {
+    const body = (await request.json()) as {
+      requestId?: string;
+      status?: 'RECEIVED' | 'PREPARING' | 'DELIVERED';
+      actorEmail?: string;
+      actorRole?: StaffRole;
+    };
+
+    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
+    const actorRole = body.actorRole;
+
+    if (!hasPermission(actorRole, 'MANAGE_SERVICE_REQUESTS') || !actorRole) {
+      recordAuditLog({
+        actorEmail,
+        actorRole: actorRole ?? 'SYSTEM',
+        action: 'RBAC_DENIED_SERVICE_DISPATCH',
+        entityType: 'BOOKING',
+        entityId: body.requestId?.trim() || 'SRV-TICKET',
+        details: `Blocked service status update by role ${actorRole ?? 'NONE'}.`,
+      });
+      return NextResponse.json(
+        {
+          error:
+            'Forbidden: Sign in with an authorized staff role to dispatch Room Service, Bar, or Kitchen orders.',
+        },
+        { status: 403 }
+      );
+    }
+
+    const verifiedRole: StaffRole = actorRole;
+    const requestId = body.requestId?.trim() ?? '';
+    const status = body.status;
+
+    if (
+      !requestId ||
+      !status ||
+      !['RECEIVED', 'PREPARING', 'DELIVERED'].includes(status)
+    ) {
+      return NextResponse.json(
+        { error: 'Valid requestId and status are required.' },
+        { status: 400 }
+      );
+    }
+
+    const idx = serviceRequestsStore.findIndex(
+      (r) => r.requestId === requestId
+    );
+    if (idx < 0) {
+      return NextResponse.json(
+        { error: 'Service request not found.' },
+        { status: 404 }
+      );
+    }
+
+    const persistedToDatabase = await tryUpdateServiceStatusInMySql(
+      requestId,
+      status
+    );
+    serviceRequestsStore[idx] = {
+      ...serviceRequestsStore[idx],
+      status,
+    };
+
+    recordAuditLog({
+      actorEmail,
+      actorRole: verifiedRole,
+      action: 'SERVICE_STATUS_UPDATED',
+      entityType: 'BOOKING',
+      entityId: requestId,
+      details: `Updated ${serviceRequestsStore[idx].department} ticket ${requestId} (${serviceRequestsStore[idx].location}) to ${status}.`,
+    });
+
+    return NextResponse.json(
+      {
+        persistedToDatabase,
+        request: serviceRequestsStore[idx],
+      },
+      { status: 200 }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid status update payload.' },
+      { status: 400 }
+    );
+  }
+}
+src/app/pms/finance/page.tsx 
+import FinanceReconciliationDashboard from '@/components/pms/FinanceReconciliationDashboard';
+
+export const dynamic = 'force-dynamic';
+
+export default function PmsFinancePage() {
+  return <FinanceReconciliationDashboard />;
+}
+
+src/components/pms/FinanceReconciliationDashboard.tsx
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+
+interface BookingLedgerRow {
+  bookingId: number;
+  bookingReference: string;
+  unitId: string;
+  status: string;
+  displayCurrency: string;
+  snapshotTotalMinor: number;
+  chargesMinor: number;
+  paymentsMinor: number;
+  refundsMinor: number;
+  netFolioMinor: number;
+  gatewayPaidNGN: number;
+  driftMinor: number;
+}
+
+interface LedgerSummaryResponse {
+  generatedAt: string;
+  totals: {
+    bookingCount: number;
+    driftedCount: number;
+    snapshotTotalMinor: number;
+    chargesMinor: number;
+    paymentsMinor: number;
+    refundsMinor: number;
+    netFolioMinor: number;
+    gatewayPaidNGN: number;
+  };
+  outbox: {
+    pending: number;
+    processing: number;
+    failed: number;
+    sent: number;
+  };
+  inventory: {
+    activeHolds: number;
+    expiredHolds: number;
+    bookedNights: number;
+  };
+  bookings: BookingLedgerRow[];
+}
+
+function formatNGNFromMinor(minor: number): string {
+  return new Intl.NumberFormat('en-NG', {
+    style: 'currency',
+    currency: 'NGN',
+    maximumFractionDigits: 0,
+  }).format(Math.round(minor / 100));
+}
+
+export default function FinanceReconciliationDashboard() {
+  const [data, setData] = useState<LedgerSummaryResponse | null>(null);
+  const [statusFilter, setStatusFilter] = useState<string>('');
+  const [workerSecret, setWorkerSecret] = useState<string>('');
+  const [loading, setLoading] = useState<boolean>(true);
+  const [actionMsg, setActionMsg] = useState<string>('');
+  const [error, setError] = useState<string>('');
+
+  const loadSummary = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}&limit=50` : '?limit=50';
+      const res = await fetch(`/api/pms/ledger-summary${qs}`, {
+        cache: 'no-store',
+      });
+      const json = (await res.json()) as LedgerSummaryResponse & { error?: string };
+      if (!res.ok) {
+        setError(json.error || 'Failed to load ledger summary.');
+        return;
+      }
+      setData(json);
+    } catch {
+      setError('Network error while loading ledger summary.');
+    } finally {
+      setLoading(false);
+    }
+  }, [statusFilter]);
+
+  useEffect(() => {
+    void loadSummary();
+  }, [loadSummary]);
+
+  async function runWorkerAction(endpoint: '/api/pms/reconcile' | '/api/pms/outbox/dispatch') {
+    setActionMsg('');
+    setError('');
+    if (!workerSecret.trim()) {
+      setError('Enter the worker secret to run reconciliation or outbox dispatch.');
+      return;
+    }
+
+    try {
+      const payload =
+        endpoint === '/api/pms/reconcile'
+          ? { limit: 100, dryRun: false }
+          : { limit: 50, maxAttempts: 5 };
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-worker-secret': workerSecret.trim(),
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as Record<string, unknown>;
+      if (!res.ok) {
+        setError(String(json.error || `Worker action failed (${res.status}).`));
+        return;
+      }
+
+      if (endpoint === '/api/pms/reconcile') {
+        setActionMsg(
+          `Reconciled: expired ${json.expiredBookings ?? 0} hold(s), flagged ${json.driftedBookings ?? 0} drift row(s).`
+        );
+      } else {
+        setActionMsg(
+          `Outbox drained: claimed ${json.claimed ?? 0}, sent ${json.sent ?? 0}, failed ${json.failed ?? 0}.`
+        );
+      }
+      await loadSummary();
+    } catch {
+      setError('Network error while running worker action.');
+    }
+  }
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-6 p-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">
+            Abmato PMS Finance &amp; Reconciliation
+          </h1>
+          <p className="text-sm text-neutral-500">
+            Live folio balances, inventory holds, outbox queue health, and drift checks.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="rounded-md border px-3 py-2 text-sm"
+            aria-label="Filter bookings by status"
+          >
+            <option value="">All statuses</option>
+            <option value="PENDING_HOLD">PENDING_HOLD</option>
+            <option value="CONFIRMED">CONFIRMED</option>
+            <option value="COMPLETED">COMPLETED</option>
+            <option value="CANCELLED">CANCELLED</option>
+          </select>
+
+          <input
+            type="password"
+            value={workerSecret}
+            onChange={(e) => setWorkerSecret(e.target.value)}
+            placeholder="Worker secret"
+            className="rounded-md border px-3 py-2 text-sm"
+          />
+
+          <button
+            type="button"
+            onClick={() => void runWorkerAction('/api/pms/reconcile')}
+            className="rounded-md bg-neutral-900 px-3 py-2 text-sm font-medium text-white hover:bg-neutral-800"
+          >
+            Run Reconcile
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void runWorkerAction('/api/pms/outbox/dispatch')}
+            className="rounded-md border px-3 py-2 text-sm font-medium hover:bg-neutral-50"
+          >
+            Dispatch Outbox
+          </button>
+        </div>
+      </div>
+
+      {error ? (
+        <div className="rounded-md border border-red-300 bg-red-50 p-3 text-sm text-red-800">
+          {error}
+        </div>
+      ) : null}
+
+      {actionMsg ? (
+        <div className="rounded-md border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-800">
+          {actionMsg}
+        </div>
+      ) : null}
+
+      {data ? (
+        <>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-lg border p-4">
+              <div className="text-xs uppercase text-neutral-500">Snapshot Revenue</div>
+              <div className="mt-1 text-xl font-semibold">
+                {formatNGNFromMinor(data.totals.snapshotTotalMinor)}
+              </div>
+              <div className="mt-1 text-xs text-neutral-500">
+                Gateway paid: ₦{Number(data.totals.gatewayPaidNGN).toLocaleString('en-NG')}
+              </div>
+            </div>
+
+            <div className="rounded-lg border p-4">
+              <div className="text-xs uppercase text-neutral-500">Net Folio Balance</div>
+              <div className="mt-1 text-xl font-semibold">
+                {formatNGNFromMinor(data.totals.netFolioMinor)}
+              </div>
+              <div className="mt-1 text-xs text-neutral-500">
+                Drifted rows: {data.totals.driftedCount}
+              </div>
+            </div>
+
+            <div className="rounded-lg border p-4">
+              <div className="text-xs uppercase text-neutral-500">Inventory Calendar</div>
+              <div className="mt-1 text-xl font-semibold">
+                {data.inventory.bookedNights} booked
+              </div>
+              <div className="mt-1 text-xs text-neutral-500">
+                Active holds: {data.inventory.activeHolds} · Expired: {data.inventory.expiredHolds}
+              </div>
+            </div>
+
+            <div className="rounded-lg border p-4">
+              <div className="text-xs uppercase text-neutral-500">Outbox Queue</div>
+              <div className="mt-1 text-xl font-semibold">
+                {data.outbox.pending} pending
+              </div>
+              <div className="mt-1 text-xs text-neutral-500">
+                Sent: {data.outbox.sent} · Failed: {data.outbox.failed}
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border">
+            <table className="min-w-full divide-y text-sm">
+              <thead className="bg-neutral-50 text-left text-xs uppercase text-neutral-500">
+                <tr>
+                  <th className="px-4 py-3">Reference</th>
+                  <th className="px-4 py-3">Unit</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3 text-right">Snapshot</th>
+                  <th className="px-4 py-3 text-right">Charges</th>
+                  <th className="px-4 py-3 text-right">Payments</th>
+                  <th className="px-4 py-3 text-right">Refunds</th>
+                  <th className="px-4 py-3 text-right">Net Folio</th>
+                  <th className="px-4 py-3 text-right">Drift</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {data.bookings.map((row) => (
+                  <tr
+                    key={row.bookingId}
+                    className={row.driftMinor !== 0 ? 'bg-amber-50/60' : ''}
+                  >
+                    <td className="px-4 py-3 font-medium">{row.bookingReference}</td>
+                    <td className="px-4 py-3">{row.unitId}</td>
+                    <td className="px-4 py-3">{row.status}</td>
+                    <td className="px-4 py-3 text-right">
+                      {formatNGNFromMinor(row.snapshotTotalMinor)}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {formatNGNFromMinor(row.chargesMinor)}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {formatNGNFromMinor(row.paymentsMinor)}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {formatNGNFromMinor(row.refundsMinor)}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      {formatNGNFromMinor(row.netFolioMinor)}
+                    </td>
+                    <td
+                      className={`px-4 py-3 text-right font-medium ${
+                        row.driftMinor !== 0 ? 'text-red-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {formatNGNFromMinor(row.driftMinor)}
+                    </td>
+                  </tr>
+                ))}
+                {data.bookings.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="px-4 py-6 text-center text-neutral-500">
+                      No bookings match the selected filter.
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : loading ? (
+        <div className="rounded-lg border p-6 text-sm text-neutral-500">
+          Loading PMS ledger summary…
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+src/lib/db.ts (optional unused-disable cleanup)
+import mysql, { type Pool, type PoolConnection } from 'mysql2/promise';
+
+export interface DbConfig {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  ssl?: { rejectUnauthorized: boolean };
+  enableCleartextPlugin?: boolean;
+}
+
+declare global {
+  // eslint-disable-next-line no-var
+  var __abmatoMySqlPool: Pool | undefined;
+  // eslint-disable-next-line no-var
+  var __abmatoMySqlPoolKey: string | undefined;
+}
+
+export function getMySqlConfig(): DbConfig | null {
+  const host = process.env.DATABASE_HOST?.trim();
+  const database = process.env.DATABASE_NAME?.trim();
+  const user = process.env.DATABASE_USER?.trim();
+
+  if (!host || !database || !user) {
+    return null;
+  }
+
+  const parsedPort = Number(process.env.DATABASE_PORT || 3306);
+  const useSsl = process.env.DATABASE_SSL?.trim().toLowerCase() === 'true';
+
+  return {
+    host,
+    port: Number.isFinite(parsedPort) ? parsedPort : 3306,
+    database,
+    user,
+    password: process.env.DATABASE_PASSWORD ?? '',
+    ...(useSsl
+      ? { ssl: { rejectUnauthorized: false }, enableCleartextPlugin: true }
+      : {}),
+  };
+}
+
+export function getMySqlPool(): Pool | null {
+  const config = getMySqlConfig();
+  if (!config) {
+    return null;
+  }
+
+  const poolKey = JSON.stringify({
+    host: config.host,
+    port: config.port,
+    database: config.database,
+    user: config.user,
+    useSsl: Boolean(config.ssl),
+    enableCleartextPlugin: Boolean(config.enableCleartextPlugin),
+  });
+
+  if (globalThis.__abmatoMySqlPool && globalThis.__abmatoMySqlPoolKey === poolKey) {
+    return globalThis.__abmatoMySqlPool;
+  }
+
+  const pool = mysql.createPool({
+    host: config.host,
+    port: config.port,
+    database: config.database,
+    user: config.user,
+    password: config.password,
+    ssl: config.ssl,
+    enableCleartextPlugin: config.enableCleartextPlugin,
+    connectTimeout: 10000,
+    waitForConnections: true,
+    connectionLimit: 5,
+    queueLimit: 0,
+    enableKeepAlive: true,
+    keepAliveInitialDelay: 10000,
+  });
+
+  globalThis.__abmatoMySqlPool = pool;
+  globalThis.__abmatoMySqlPoolKey = poolKey;
+  return pool;
+}
+
+export async function createMySqlConnection(): Promise<PoolConnection | null> {
+  const pool = getMySqlPool();
+  if (!pool) {
+    return null;
+  }
+
+  const conn = await pool.getConnection();
+  const originalEnd = conn.end.bind(conn);
+  let released = false;
+
+  // Keep existing `finally { await conn.end(); }` callers safe by releasing back to the pool.
+  conn.end = (async () => {
+    if (released) return;
+    released = true;
+    conn.release();
+  }) as PoolConnection['end'];
+
+  // Preserve direct close capability if ever needed for diagnostics.
+  (conn as PoolConnection & { destroyConnection?: typeof originalEnd }).destroyConnection =
+    originalEnd;
+
+  return conn;
+}
+
+export async function closeMySqlPool(): Promise<void> {
+  if (!globalThis.__abmatoMySqlPool) return;
+  const pool = globalThis.__abmatoMySqlPool;
+  globalThis.__abmatoMySqlPool = undefined;
+  globalThis.__abmatoMySqlPoolKey = undefined;
+  await pool.end();
+}
+
+src/app/page.tsx
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Navbar from '@/components/Navbar';
+import PropertyCard from '@/components/PropertyCard';
+import PropertyDetailModal from '@/components/PropertyDetailModal';
+import BookingModal from '@/components/BookingModal';
+import {
+  ABMATO_LOCATIONS,
+  ABMATO_PROPERTIES,
+  ABMATO_SERVICE_MENU,
+} from '@/data/properties';
+import { formatMoneyFromNGN } from '@/lib/pricing';
+import {
+  BlockedDateRange,
+  BookingRecord,
+  CurrencyCode,
+  HospitalityServiceRequest,
+  LocationName,
+  MenuChartItem,
+  MenuPaymentMode,
+  PropertyCategory,
+  PropertyUnit,
+  ServiceDepartment,
+} from '@/types/booking';
+
+const CATEGORIES: Array<'All' | PropertyCategory> = [
+  'All',
+  'Hotel Suite',
+  'Vacation Villa',
+  'Penthouse Apartment',
+  'Beachfront Residence',
+];
+
+const MENU_DEPARTMENTS: Array<'All' | ServiceDepartment> = [
+  'All',
+  'Kitchen',
+  'Bar',
+  'Room Service',
+];
+
+const PENDING_CHECKOUT_STORAGE_KEY = 'abmato_pending_checkout';
+const CONFIRMED_BOOKINGS_STORAGE_KEY = 'abmato_confirmed_bookings';
+
+interface PendingCheckoutMeta {
+  unitId?: string;
+  checkIn?: string;
+  checkOut?: string;
+  guests?: number;
+  currency?: CurrencyCode;
+}
+
+function offsetDateIso(daysFromNow: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + daysFromNow);
+  return d.toISOString().slice(0, 10);
+}
+
+function extractBlockedBounds(range: BlockedDateRange): {
+  from?: string;
+  to?: string;
+} {
+  const rec = range as unknown as Record<string, unknown>;
+  const from =
+    typeof rec.checkIn === 'string'
+      ? rec.checkIn
+      : typeof rec.start === 'string'
+      ? rec.start
+      : undefined;
+  const to =
+    typeof rec.checkOut === 'string'
+      ? rec.checkOut
+      : typeof rec.end === 'string'
+      ? rec.end
+      : undefined;
+  return { from, to };
+}
+
+function isUnitAvailable(
+  unit: PropertyUnit,
+  checkIn: string,
+  checkOut: string
+): boolean {
+  if (!checkIn || !checkOut) return true;
+  const start = new Date(checkIn).getTime();
+  const end = new Date(checkOut).getTime();
+  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return true;
+
+  return !unit.blockedDateRanges.some((range) => {
+    const { from, to } = extractBlockedBounds(range);
+    if (!from || !to) return false;
+    const bStart = new Date(from).getTime();
+    const bEnd = new Date(to).getTime();
+    if (Number.isNaN(bStart) || Number.isNaN(bEnd)) return false;
+    return start < bEnd && end > bStart;
+  });
+}
+
+function normalizeRoomToken(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function readSessionConfirmedBookings(): BookingRecord[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.sessionStorage.getItem(CONFIRMED_BOOKINGS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as BookingRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function mergeBookingsByReference(
+  primary: BookingRecord[],
+  secondary: BookingRecord[]
+): BookingRecord[] {
+  const map = new Map<string, BookingRecord>();
+  for (const b of secondary) {
+    map.set(b.bookingReference.toUpperCase(), b);
+  }
+  for (const b of primary) {
+    map.set(b.bookingReference.toUpperCase(), b);
+  }
+  return Array.from(map.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
+}
+
+export default function HomePage() {
+  const [currency, setCurrency] = useState<CurrencyCode>('NGN');
+  const [catalog, setCatalog] = useState<PropertyUnit[]>(ABMATO_PROPERTIES);
+  const [selectedLocation, setSelectedLocation] = useState<
+    'All' | LocationName
+  >('All');
+  const [selectedCategory, setSelectedCategory] = useState<
+    'All' | PropertyCategory
+  >('All');
+  const [checkIn, setCheckIn] = useState<string>('');
+  const [checkOut, setCheckOut] = useState<string>('');
+  const [guests, setGuests] = useState<number>(2);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [copyrightYear, setCopyrightYear] = useState<number>(2026);
+
+  // Menu Chart & Kitchen/Frontdesk Guest Request State
+  const [menuItems, setMenuItems] = useState<MenuChartItem[]>(() =>
+    ABMATO_SERVICE_MENU.map((item) => ({
+      ...item,
+      isAvailable: true,
+      updatedAt: '2026-12-12T08:00:00.000Z',
+    }))
+  );
+  const [menuDeptFilter, setMenuDeptFilter] = useState<'All' | ServiceDepartment>(
+    'All'
+  );
+  const [selectedMenuIds, setSelectedMenuIds] = useState<string[]>([]);
+  const [serviceLocation, setServiceLocation] = useState<LocationName>('Abuja');
+  const [serviceDepartment, setServiceDepartment] =
+    useState<ServiceDepartment>('Kitchen');
+  const [referenceRoomNumber, setReferenceRoomNumber] = useState<string>('');
+  const [serviceGuestName, setServiceGuestName] = useState<string>('');
+  const [bookingReference, setBookingReference] = useState<string>('');
+  const [paymentMode, setPaymentMode] =
+    useState<MenuPaymentMode>('BILL_TO_ROOM');
+  const [paymentReference, setPaymentReference] = useState<string>('');
+  const [serviceNotes, setServiceNotes] = useState<string>('');
+  const [serviceSubmitting, setServiceSubmitting] = useState<boolean>(false);
+  const [submittedServiceTicket, setSubmittedServiceTicket] =
+    useState<HospitalityServiceRequest | null>(null);
+  const [serviceError, setServiceError] = useState<string | null>(null);
+  const lastAutoFilledRefKey = useRef<string>('');
+  const callbackReopenHandledRef = useRef<boolean>(false);
+
+  const [detailUnit, setDetailUnit] = useState<PropertyUnit | null>(null);
+  const [bookingUnit, setBookingUnit] = useState<PropertyUnit | null>(null);
+  const [bookings, setBookings] = useState<BookingRecord[]>([]);
+  const [bookingsModalOpen, setBookingsModalOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    let active = true;
+
+    async function syncLiveCatalogAndMenu() {
+      try {
+        const [propRes, menuRes] = await Promise.all([
+          fetch('/api/properties', { cache: 'no-store' }),
+          fetch('/api/menu-chart', { cache: 'no-store' }),
+        ]);
+        if (!active) return;
+
+        const now = new Date();
+        setCopyrightYear(now.getFullYear());
+        setCheckIn((prev) => prev || offsetDateIso(2));
+        setCheckOut((prev) => prev || offsetDateIso(5));
+
+        if (propRes.ok) {
+          const propData = await propRes.json();
+          if (Array.isArray(propData.units) && propData.units.length > 0) {
+            setCatalog(propData.units as PropertyUnit[]);
+          }
+        }
+
+        if (menuRes.ok) {
+          const menuData = await menuRes.json();
+          if (Array.isArray(menuData.items) && menuData.items.length > 0) {
+            setMenuItems(menuData.items as MenuChartItem[]);
+          }
+        }
+      } catch {
+        // Fallback to static catalog and menu
+      }
+    }
+
+    void syncLiveCatalogAndMenu();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const refreshBookings = useCallback(async () => {
+    const sessionBookings = readSessionConfirmedBookings();
+    try {
+      const res = await fetch('/api/bookings', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        const serverBookings = Array.isArray(data.bookings)
+          ? (data.bookings as BookingRecord[])
+          : [];
+        setBookings(mergeBookingsByReference(serverBookings, sessionBookings));
+        return;
+      }
+    } catch {
+      // Ignore network error on background refresh
+    }
+    if (sessionBookings.length > 0) {
+      setBookings((prev) => mergeBookingsByReference(prev, sessionBookings));
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (active) {
+        void refreshBookings();
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [refreshBookings]);
+
+  // Reopen BookingModal on Flutterwave return so callback verification executes
+  useEffect(() => {
+    if (typeof window === 'undefined' || callbackReopenHandledRef.current) {
+      return;
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const paymentFlag = params.get('payment');
+    const txRefParam = params.get('tx_ref')?.trim() ?? '';
+    const txIdParam = params.get('transaction_id')?.trim() ?? '';
+
+    if (paymentFlag !== 'flutterwave' && !txRefParam && !txIdParam) {
+      return;
+    }
+
+    const rawPending = window.sessionStorage.getItem(
+      PENDING_CHECKOUT_STORAGE_KEY
+    );
+    if (!rawPending) return;
+
+    let pending: PendingCheckoutMeta | null = null;
+    try {
+      pending = JSON.parse(rawPending) as PendingCheckoutMeta;
+    } catch {
+      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      return;
+    }
+
+    if (!pending?.unitId) return;
+    const matchedUnit = catalog.find((u) => u.id === pending.unitId);
+    if (!matchedUnit) return;
+
+    callbackReopenHandledRef.current = true;
+    if (pending.checkIn) setCheckIn(pending.checkIn);
+    if (pending.checkOut) setCheckOut(pending.checkOut);
+    if (typeof pending.guests === 'number' && pending.guests > 0) {
+      setGuests(pending.guests);
+    }
+    if (pending.currency) setCurrency(pending.currency);
+    setBookingUnit(matchedUnit);
+  }, [catalog]);
+
+  // Auto-match checked-in/active guest details when reference room number changes
+  const matchedGuestBooking = useMemo<BookingRecord | null>(() => {
+    const rawQuery = referenceRoomNumber.trim();
+    const rawRef = bookingReference.trim().toUpperCase();
+    if (!rawQuery && !rawRef) return null;
+
+    const normQuery = normalizeRoomToken(rawQuery);
+    const activeBookings = bookings.filter(
+      (b) => b.status !== 'CANCELLED' && b.status !== 'COMPLETED'
+    );
+    const pool = activeBookings.length > 0 ? activeBookings : bookings;
+
+    const scoreBooking = (b: BookingRecord): number => {
+      let score = 0;
+      if (rawRef && b.bookingReference.toUpperCase() === rawRef) {
+        score += 100;
+      }
+      if (b.unit.location === serviceLocation) {
+        score += 10;
+      }
+      if (String(b.status) === 'CHECKED_IN') {
+        score += 25;
+      } else if (b.status === 'CONFIRMED') {
+        score += 15;
+      }
+
+      if (!normQuery) return score;
+
+      const unitCodeNorm = normalizeRoomToken(b.unit.unitCode);
+      const unitNameNorm = normalizeRoomToken(b.unit.name);
+      const unitIdNorm = normalizeRoomToken(b.unit.id);
+      const refNorm = normalizeRoomToken(b.bookingReference);
+      const trailingRoomMatch = b.unit.name.match(/(\d+)\s*$/);
+      const trailingNum = trailingRoomMatch ? trailingRoomMatch[1] : '';
+
+      if (refNorm === normQuery) score += 90;
+      if (unitCodeNorm === normQuery || unitCodeNorm.endsWith(normQuery)) {
+        score += 70;
+      }
+      if (trailingNum && normQuery === trailingNum) {
+        score += 65;
+      }
+      if (
+        unitNameNorm.includes(normQuery) ||
+        unitIdNorm.includes(normQuery) ||
+        unitCodeNorm.includes(normQuery)
+      ) {
+        score += 45;
+      }
+      return score;
+    };
+
+    let best: BookingRecord | null = null;
+    let bestScore = 0;
+    for (const b of pool) {
+      const s = scoreBooking(b);
+      if (s > bestScore) {
+        bestScore = s;
+        best = b;
+      }
+    }
+
+    return bestScore >= 45 ? best : null;
+  }, [bookings, referenceRoomNumber, bookingReference, serviceLocation]);
+
+  useEffect(() => {
+    if (!matchedGuestBooking) return;
+    const key = `${serviceLocation}:${referenceRoomNumber.trim().toLowerCase()}:${matchedGuestBooking.bookingReference}`;
+    if (lastAutoFilledRefKey.current === key) return;
+    lastAutoFilledRefKey.current = key;
+
+    setServiceGuestName(matchedGuestBooking.guest.fullName);
+    setBookingReference(matchedGuestBooking.bookingReference);
+  }, [matchedGuestBooking, referenceRoomNumber, serviceLocation]);
+
+  const availableMenuItems = useMemo(() => {
+    return menuItems.filter((item) => {
+      if (!item.isAvailable) return false;
+      if (menuDeptFilter !== 'All' && item.department !== menuDeptFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [menuItems, menuDeptFilter]);
+
+  const chosenMenuObjects = useMemo(() => {
+    return menuItems.filter((m) => selectedMenuIds.includes(m.id));
+  }, [menuItems, selectedMenuIds]);
+
+  const menuOrderTotalNGN = useMemo(() => {
+    return chosenMenuObjects.reduce(
+      (sum, item) => sum + (Number(item.priceNGN) || 0),
+      0
+    );
+  }, [chosenMenuObjects]);
+
+  const toggleMenuSelection = (item: MenuChartItem) => {
+    setSelectedMenuIds((prev) => {
+      const exists = prev.includes(item.id);
+      const next = exists ? prev.filter((id) => id !== item.id) : [...prev, item.id];
+      return next;
+    });
+    setServiceDepartment(item.department);
+  };
+
+  const handleSubmitServiceRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setServiceError(null);
+    setSubmittedServiceTicket(null);
+
+    const cleanRoomRef = referenceRoomNumber.trim();
+    if (!cleanRoomRef) {
+      setServiceError(
+        'Please indicate your reference room or apartment number where the request is coming from.'
+      );
+      return;
+    }
+
+    if (!serviceGuestName.trim()) {
+      setServiceError('Please enter your name for the order.');
+      return;
+    }
+
+    const summary =
+      chosenMenuObjects.length > 0
+        ? chosenMenuObjects.map((i) => i.name).join(', ')
+        : serviceNotes.trim() || `${serviceDepartment} Request`;
+
+    const primaryDept: ServiceDepartment =
+      chosenMenuObjects[0]?.department ?? serviceDepartment;
+
+    setServiceSubmitting(true);
+    try {
+      const res = await fetch('/api/service-requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          location: serviceLocation,
+          roomOrApartment: matchedGuestBooking
+            ? `${matchedGuestBooking.unit.name} (${cleanRoomRef})`
+            : cleanRoomRef,
+          bookingReference:
+            bookingReference.trim() ||
+            matchedGuestBooking?.bookingReference ||
+            undefined,
+          guestName: serviceGuestName.trim(),
+          department: primaryDept,
+          itemsSummary: summary,
+          estimatedTotalNGN: menuOrderTotalNGN,
+          paymentMode,
+          paymentReference:
+            paymentMode === 'PAID_UPFRONT'
+              ? paymentReference.trim() || `PAID-${Date.now()}`
+              : undefined,
+          notes: serviceNotes.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.request) {
+        setServiceError(data.error || 'Could not submit menu request.');
+        setServiceSubmitting(false);
+        return;
+      }
+
+      setSubmittedServiceTicket(data.request as HospitalityServiceRequest);
+      setSelectedMenuIds([]);
+      setServiceNotes('');
+      setServiceSubmitting(false);
+    } catch {
+      setServiceError('Network error submitting menu request.');
+      setServiceSubmitting(false);
+    }
+  };
+
+  const filteredProperties = useMemo(() => {
+    return catalog.filter((unit) => {
+      if (selectedLocation !== 'All' && unit.location !== selectedLocation) {
+        return false;
+      }
+      if (selectedCategory !== 'All' && unit.category !== selectedCategory) {
+        return false;
+      }
+      if (guests > unit.maxGuests) {
+        return false;
+      }
+      if (!isUnitAvailable(unit, checkIn, checkOut)) {
+        return false;
+      }
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        const matches =
+          unit.name.toLowerCase().includes(q) ||
+          unit.city.toLowerCase().includes(q) ||
+          unit.location.toLowerCase().includes(q) ||
+          unit.unitCode.toLowerCase().includes(q) ||
+          (unit.apartmentName ?? '').toLowerCase().includes(q) ||
+          unit.category.toLowerCase().includes(q) ||
+          unit.amenities.some((a) => a.toLowerCase().includes(q));
+        if (!matches) return false;
+      }
+      return true;
+    });
+  }, [
+    catalog,
+    selectedLocation,
+    selectedCategory,
+    guests,
+    checkIn,
+    checkOut,
+    searchQuery,
+  ]);
+
+  const activeLocationSpec = useMemo(() => {
+    if (selectedLocation === 'All') return null;
+    return ABMATO_LOCATIONS.find((l) => l.id === selectedLocation) ?? null;
+  }, [selectedLocation]);
+
+  const handleBookingCreated = useCallback((record: BookingRecord) => {
+    setBookings((prev) => mergeBookingsByReference([record], prev));
+  }, []);
+
+  return (
+    <div
+      id="top"
+      className="min-h-screen flex flex-col bg-[#f9f8f6] text-stone-900"
+    >
+      <Navbar
+        currency={currency}
+        onCurrencyChange={setCurrency}
+        bookingCount={bookings.length}
+        onOpenBookingsModal={() => {
+          void refreshBookings();
+          setBookingsModalOpen(true);
+        }}
+      />
+
+      {/* Hero Section */}
+      <section className="relative bg-[#19191a] text-white overflow-hidden">
+        <div
+          className="absolute inset-0 bg-cover bg-center opacity-45"
+          style={{ backgroundImage: "url('/img/hero/hero-1.jpg')" }}
+        />
+        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 lg:py-28 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
+          <div className="lg:col-span-7 space-y-5">
+            <p className="text-xs uppercase tracking-[0.25em] text-[#dfa974] font-semibold">
+              Abmato Vacation Home &bull; Abuja &bull; Lagos &bull; Ogbomosho
+            </p>
+            <h1 className="font-serif text-4xl sm:text-5xl lg:text-6xl font-bold leading-tight">
+              Abmato Vacation Home Across Nigeria.
+            </h1>
+            <p className="text-stone-200 text-base sm:text-lg max-w-2xl leading-relaxed">
+              Hospitality across <strong>Abuja</strong>, <strong>Lagos</strong>,
+              and <strong>Ogbomosho</strong> with rooms &amp; apartments,
+              live Menu Chart ordering with Kitchen &amp; Frontdesk alerts, and
+              instant online payment in NGN, USD, EUR, or GBP.
+            </p>
+            <div className="flex flex-wrap items-center gap-4 pt-2">
+              <a
+                href="#rooms"
+                className="bg-[#dfa974] hover:bg-[#c9925c] text-white text-xs font-semibold uppercase tracking-widest px-6 py-3.5 rounded transition shadow-md"
+              >
+                Explore Rooms
+              </a>
+              <a
+                href="#menu-chart"
+                className="border border-white/40 hover:border-[#dfa974] hover:text-[#dfa974] text-white text-xs font-semibold uppercase tracking-widest px-6 py-3.5 rounded transition"
+              >
+                Menu Chart
+              </a>
+            </div>
+          </div>
+
+          {/* Search & Availability Widget */}
+          <div className="lg:col-span-5 bg-white text-stone-900 rounded-xl p-6 shadow-2xl border border-stone-100">
+            <h2 className="font-serif text-xl font-bold text-stone-900 mb-1">
+              Check Room Availability
+            </h2>
+            <p className="text-xs text-stone-500 mb-4">
+              Select a location &amp; dates for live multi-currency pricing
+            </p>
+
+            <div className="space-y-3.5 text-sm">
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-stone-600 mb-1">
+                  Destination Location
+                </label>
+                <select
+                  value={selectedLocation}
+                  onChange={(e) =>
+                    setSelectedLocation(e.target.value as 'All' | LocationName)
+                  }
+                  className="w-full border border-stone-300 rounded px-3 py-2 focus:outline-none focus:border-[#dfa974]"
+                >
+                  <option value="All">
+                    All Locations (Abuja, Lagos, Ogbomosho)
+                  </option>
+                  {ABMATO_LOCATIONS.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name} ({loc.cityLabel})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-stone-600 mb-1">
+                    Check-In
+                  </label>
+                  <input
+                    type="date"
+                    value={checkIn}
+                    onChange={(e) => setCheckIn(e.target.value)}
+                    className="w-full border border-stone-300 rounded px-3 py-2 text-sm focus:outline-none focus:border-[#dfa974]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-stone-600 mb-1">
+                    Check-Out
+                  </label>
+                  <input
+                    type="date"
+                    value={checkOut}
+                    min={checkIn}
+                    onChange={(e) => setCheckOut(e.target.value)}
+                    className="w-full border border-stone-300 rounded px-3 py-2 text-sm focus:outline-none focus:border-[#dfa974]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-stone-600 mb-1">
+                    Guests
+                  </label>
+                  <select
+                    value={guests}
+                    onChange={(e) => setGuests(Number(e.target.value))}
+                    className="w-full border border-stone-300 rounded px-3 py-2 focus:outline-none focus:border-[#dfa974]"
+                  >
+                    {[1, 2, 3, 4, 5, 6].map((n) => (
+                      <option key={n} value={n}>
+                        {n} {n === 1 ? 'Guest' : 'Guests'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-stone-600 mb-1">
+                    Room / Code
+                  </label>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="e.g. Room 101, Lagos Apt"
+                    className="w-full border border-stone-300 rounded px-3 py-2 focus:outline-none focus:border-[#dfa974]"
+                  />
+                </div>
+              </div>
+
+              <a
+                href="#rooms"
+                className="block w-full text-center bg-[#dfa974] hover:bg-[#c9925c] text-white font-semibold uppercase tracking-wider text-xs py-3 rounded transition mt-2"
+              >
+                Show Matching Rooms ({filteredProperties.length})
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Three Locations Overview Strip */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 -mt-6 relative z-10 w-full">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {ABMATO_LOCATIONS.map((loc) => {
+            const isSelected = selectedLocation === loc.id;
+            return (
+              <button
+                key={loc.id}
+                type="button"
+                onClick={() =>
+                  setSelectedLocation(isSelected ? 'All' : loc.id)
+                }
+                className={`text-left rounded-xl p-4 border transition shadow-sm ${
+                  isSelected
+                    ? 'bg-[#19191a] text-white border-[#dfa974]'
+                    : 'bg-white text-stone-900 border-stone-200 hover:border-[#dfa974]'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs uppercase tracking-widest text-[#dfa974] font-bold">
+                    {loc.name}
+                  </span>
+                  <span className="text-[11px] font-semibold opacity-80">
+                    {isSelected ? 'Filtered (Click to clear)' : 'Filter Location'}
+                  </span>
+                </div>
+                <p className="font-serif text-lg font-bold mt-1">
+                  {loc.cityLabel}
+                </p>
+                <p className="text-xs text-[#dfa974] mt-1">{loc.website}</p>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Rooms & Apartments Catalog */}
+      <section
+        id="rooms"
+        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 w-full"
+      >
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-8">
+          <div>
+            <p className="text-xs uppercase tracking-[0.2em] text-[#dfa974] font-bold">
+              {activeLocationSpec
+                ? `${activeLocationSpec.name} — ${activeLocationSpec.cityLabel}`
+                : 'Abuja • Lagos • Ogbomosho'}
+            </p>
+            <h2 className="font-serif text-3xl sm:text-4xl font-bold text-stone-900 mt-1">
+              Rooms &amp; Vacation Apartments
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {CATEGORIES.map((cat) => {
+              const active = selectedCategory === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setSelectedCategory(cat)}
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition ${
+                    active
+                      ? 'bg-[#dfa974] text-white shadow-xs'
+                      : 'bg-white text-stone-700 border border-stone-200 hover:border-[#dfa974]'
+                  }`}
+                >
+                  {cat}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {filteredProperties.length === 0 ? (
+          <div className="bg-white border border-stone-200 rounded-xl p-12 text-center space-y-3">
+            <p className="font-serif text-xl font-bold text-stone-900">
+              No rooms match your current filters
+            </p>
+            <p className="text-sm text-stone-500">
+              Try clearing a filter, adjusting dates, or reducing guest count.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedLocation('All');
+                setSelectedCategory('All');
+                setGuests(1);
+                setSearchQuery('');
+              }}
+              className="bg-[#dfa974] text-white text-xs font-semibold uppercase tracking-wider px-5 py-2.5 rounded"
+            >
+              Reset Filters
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-7">
+            {filteredProperties.map((unit) => (
+              <PropertyCard
+                key={unit.id}
+                unit={unit}
+                currency={currency}
+                onSelectUnit={(u) => setDetailUnit(u)}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Menu Chart Section (Between Rooms and Services) */}
+      <section
+        id="menu-chart"
+        className="bg-white border-y border-stone-200 py-14"
+      >
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+            <div>
+              <p className="text-xs uppercase tracking-[0.2em] text-[#dfa974] font-bold">
+                Abmato Menu Chart &bull; Kitchen, Bar &amp; Room Service
+              </p>
+              <h2 className="font-serif text-3xl sm:text-4xl font-bold text-stone-900 mt-1">
+                Available Menu Chart
+              </h2>
+              <p className="text-sm text-stone-600 mt-1">
+                Select menu items below, enter your reference room number where
+                the request is coming from, and send directly to Kitchen &amp;
+                Frontdesk notification.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {MENU_DEPARTMENTS.map((dept) => {
+                const active = menuDeptFilter === dept;
+                return (
+                  <button
+                    key={dept}
+                    type="button"
+                    onClick={() => setMenuDeptFilter(dept)}
+                    className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer ${
+                      active
+                        ? 'bg-[#19191a] text-white'
+                        : 'bg-[#f9f8f6] text-stone-700 border border-stone-200 hover:border-[#dfa974]'
+                    }`}
+                  >
+                    {dept}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            {/* Available Menu Items List */}
+            <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {availableMenuItems.map((item) => {
+                const checked = selectedMenuIds.includes(item.id);
+                return (
+                  <label
+                    key={item.id}
+                    className={`flex items-start justify-between gap-3 border rounded-xl p-4 cursor-pointer transition ${
+                      checked
+                        ? 'border-[#dfa974] bg-amber-50/70 shadow-xs'
+                        : 'border-stone-200 bg-[#f9f8f6] hover:border-[#dfa974]'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleMenuSelection(item)}
+                        className="mt-1 accent-[#dfa974] cursor-pointer"
+                      />
+                      <div>
+                        <span className="inline-block text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-stone-200 text-stone-700 mb-1">
+                          {item.department}
+                        </span>
+                        <p className="font-semibold text-stone-900 text-sm">
+                          {item.name}
+                        </p>
+                        {item.description && (
+                          <p className="text-xs text-stone-500 mt-0.5">
+                            {item.description}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <span className="text-sm font-bold text-[#dfa974] shrink-0">
+                      {item.priceNGN === 0
+                        ? 'Complimentary'
+                        : formatMoneyFromNGN(item.priceNGN, currency)}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+
+            {/* Guest Reference Room & Kitchen / Frontdesk Dispatch Form */}
+            <form
+              onSubmit={handleSubmitServiceRequest}
+              className="lg:col-span-5 bg-[#f9f8f6] border border-stone-200 rounded-xl p-6 space-y-4 shadow-xs"
+            >
+              <div>
+                <p className="text-[11px] uppercase tracking-widest text-[#dfa974] font-bold">
+                  Kitchen &amp; Frontdesk Dispatch
+                </p>
+                <h3 className="font-serif text-xl font-bold text-stone-900">
+                  Send Menu Request
+                </h3>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Branch Location
+                  </label>
+                  <select
+                    value={serviceLocation}
+                    onChange={(e) =>
+                      setServiceLocation(e.target.value as LocationName)
+                    }
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                  >
+                    {ABMATO_LOCATIONS.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Reference Room Number *
+                  </label>
+                  <input
+                    type="text"
+                    value={referenceRoomNumber}
+                    onChange={(e) => setReferenceRoomNumber(e.target.value)}
+                    placeholder="e.g. 101, Room 101, ABM-ABJ-101"
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                    required
+                  />
+                  {matchedGuestBooking && (
+                    <p className="text-[11px] font-semibold text-emerald-700 mt-1">
+                      Auto-loaded: {matchedGuestBooking.guest.fullName} (
+                      {matchedGuestBooking.bookingReference})
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Guest Name *
+                  </label>
+                  <input
+                    type="text"
+                    value={serviceGuestName}
+                    onChange={(e) => setServiceGuestName(e.target.value)}
+                    placeholder="Auto-fills on room match"
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Booking Ref (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={bookingReference}
+                    onChange={(e) => setBookingReference(e.target.value)}
+                    placeholder="e.g. ABM-2026-..."
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Billing / Payment Status
+                  </label>
+                  <select
+                    value={paymentMode}
+                    onChange={(e) =>
+                      setPaymentMode(e.target.value as MenuPaymentMode)
+                    }
+                    className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                  >
+                    <option value="BILL_TO_ROOM">
+                      Add to Guest Bill (Pay Later)
+                    </option>
+                    <option value="PAID_UPFRONT">
+                      Paid During Request (Skip Guest Bill)
+                    </option>
+                  </select>
+                </div>
+
+                {paymentMode === 'PAID_UPFRONT' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">
+                      Payment Reference
+                    </label>
+                    <input
+                      type="text"
+                      value={paymentReference}
+                      onChange={(e) => setPaymentReference(e.target.value)}
+                      placeholder="Receipt / Flutterwave ref"
+                      className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-600 mb-1">
+                  Selected Items
+                </label>
+                <p className="text-xs bg-white border border-stone-200 rounded p-2.5 text-stone-800 min-h-[2.5rem]">
+                  {chosenMenuObjects.length > 0
+                    ? chosenMenuObjects.map((m) => m.name).join(', ')
+                    : 'Choose one or more menu items from the list or add custom notes below.'}
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-600 mb-1">
+                  Special Notes (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={serviceNotes}
+                  onChange={(e) => setServiceNotes(e.target.value)}
+                  placeholder="Spice level, allergies, delivery note..."
+                  className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="border-t border-stone-200 pt-3 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] text-stone-500">
+                    {paymentMode === 'PAID_UPFRONT'
+                      ? 'Paid During Request'
+                      : 'Added to Guest Bill'}
+                  </p>
+                  <p className="text-base font-bold text-[#dfa974]">
+                    {menuOrderTotalNGN === 0
+                      ? 'Complimentary'
+                      : formatMoneyFromNGN(menuOrderTotalNGN, currency)}
+                  </p>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={serviceSubmitting}
+                  className="bg-[#dfa974] hover:bg-[#c9925c] disabled:opacity-60 text-white text-xs font-semibold uppercase tracking-wider px-5 py-3 rounded transition cursor-pointer"
+                >
+                  {serviceSubmitting
+                    ? 'Sending...'
+                    : 'Send to Kitchen & Frontdesk'}
+                </button>
+              </div>
+
+              {serviceError && (
+                <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded p-2.5">
+                  {serviceError}
+                </p>
+              )}
+
+              {submittedServiceTicket && (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-950 space-y-1">
+                  <p className="font-bold">
+                    Sent to Kitchen &amp; Frontdesk &bull;{' '}
+                    {submittedServiceTicket.requestId}
+                  </p>
+                  <p>
+                    <strong>From:</strong>{' '}
+                    {submittedServiceTicket.roomOrApartment} (
+                    {submittedServiceTicket.location}) &bull;{' '}
+                    <strong>Guest:</strong> {submittedServiceTicket.guestName}
+                  </p>
+                  <p>
+                    <strong>Items:</strong> {submittedServiceTicket.itemsSummary}
+                  </p>
+                </div>
+              )}
+            </form>
+          </div>
+        </div>
+      </section>
+
+      {/* Services Section */}
+      <section
+        id="services"
+        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 w-full"
+      >
+        <div className="text-center max-w-2xl mx-auto mb-10">
+          <p className="text-xs uppercase tracking-[0.2em] text-[#dfa974] font-bold">
+            Hospitality Standards
+          </p>
+          <h2 className="font-serif text-3xl sm:text-4xl font-bold text-stone-900 mt-1">
+            Designed for Comfort &amp; Peace of Mind
+          </h2>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+          {[
+            {
+              title: 'Three Nigerian Locations',
+              desc: 'Abuja, Lagos, and Ogbomosho properties with rooms & apartments and clear nightly rates.',
+            },
+            {
+              title: 'Kitchen, Bar & Room Service',
+              desc: 'Order meals, drinks, and room service with automatic Kitchen & Frontdesk alerts and live status tracking.',
+            },
+            {
+              title: 'Instant Booking & Receipts',
+              desc: 'Real-time date availability, transparent fee breakdowns, and downloadable booking receipts.',
+            },
+          ].map((srv) => (
+            <div
+              key={srv.title}
+              className="bg-white border border-stone-200 rounded-xl p-6 shadow-xs"
+            >
+              <h3 className="font-serif text-lg font-bold text-stone-900 mb-2">
+                {srv.title}
+              </h3>
+              <p className="text-sm text-stone-600 leading-relaxed">
+                {srv.desc}
+              </p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* About & Footer */}
+      <footer
+        id="about"
+        className="mt-auto bg-[#19191a] text-stone-300 pt-14 pb-8"
+      >
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 md:grid-cols-3 gap-8 pb-10 border-b border-stone-800">
+          <div>
+            <p className="font-serif text-2xl font-bold text-white">
+              Abmato<span className="text-[#dfa974]">.</span>
+            </p>
+            <p className="text-sm text-stone-400 mt-3 leading-relaxed">
+              Abmato Vacation Home hospitality platform across Abuja, Lagos, and
+              Ogbomosho.
+            </p>
+          </div>
+
+          <div>
+            <h4 className="text-xs uppercase tracking-widest text-[#dfa974] font-bold mb-3">
+              Locations &amp; Contacts
+            </h4>
+            <ul className="space-y-2 text-sm text-stone-300">
+              <li>
+                <strong>Abuja:</strong> 09160914077, 09048659724 &bull;
+                info@abmatosabuja.com
+              </li>
+              <li>
+                <strong>Lagos:</strong> 09011883185 &bull;
+                info@abmatoslagos.com
+              </li>
+              <li>
+                <strong>Ogbomosho:</strong> 07041961027, 08160027749 &bull;
+                info@abmatosogbomoso.com
+              </li>
+              <li>
+                <strong>Website:</strong> www.abmatos.com
+              </li>
+            </ul>
+          </div>
+
+          <div>
+            <h4 className="text-xs uppercase tracking-widest text-[#dfa974] font-bold mb-3">
+              Multi-Currency &amp; Payments
+            </h4>
+            <p className="text-sm text-stone-400 leading-relaxed">
+              View nightly rates and totals in NGN (₦), USD ($), EUR (€), or
+              GBP (£), and complete reservations via Flutterwave.
+            </p>
+          </div>
+        </div>
+
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 flex flex-col sm:flex-row items-center justify-between text-xs text-stone-500 gap-2">
+          <p>
+            &copy; {copyrightYear} Abmato Vacation Home (www.abmatos.com). All
+            rights reserved.
+          </p>
+          <p>Abuja &bull; Lagos &bull; Ogbomosho</p>
+        </div>
+      </footer>
+
+      {/* Property Details Modal */}
+      {detailUnit && (
+        <PropertyDetailModal
+          unit={detailUnit}
+          currency={currency}
+          onClose={() => setDetailUnit(null)}
+          onProceedToBooking={(u) => {
+            setDetailUnit(null);
+            setBookingUnit(u);
+          }}
+        />
+      )}
+
+      {/* Booking & Payment Modal */}
+      {bookingUnit && (
+        <BookingModal
+          unit={bookingUnit}
+          currency={currency}
+          initialCheckIn={checkIn}
+          initialCheckOut={checkOut}
+          initialGuests={guests}
+          onClose={() => setBookingUnit(null)}
+          onBookingConfirmed={handleBookingCreated}
+        />
+      )}
+
+      {/* My Bookings Lookup Modal */}
+      {bookingsModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-2xl w-full max-h-[85vh] overflow-y-auto shadow-2xl border border-stone-200">
+            <div className="bg-[#19191a] text-white px-6 py-4 flex items-center justify-between sticky top-0">
+              <div>
+                <h3 className="font-serif text-lg font-bold">
+                  Confirmed Reservations ({bookings.length})
+                </h3>
+                <p className="text-xs text-stone-400">
+                  Booking references and payment receipts
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBookingsModalOpen(false)}
+                className="text-stone-300 hover:text-white text-2xl leading-none"
+              >
+                &times;
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              {bookings.length === 0 ? (
+                <p className="text-sm text-stone-500 text-center py-8">
+                  No reservations yet. Select any room and click &ldquo;Book
+                  Now&rdquo; to create one.
+                </p>
+              ) : (
+                bookings.map((b) => (
+                  <div
+                    key={b.bookingReference}
+                    className="border border-stone-200 rounded-lg p-4 bg-[#f9f8f6] space-y-2 text-sm"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-stone-900">
+                        {b.bookingReference}
+                      </span>
+                      <span className="text-xs font-semibold px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                        {b.status} &bull; {b.gateway}
+                      </span>
+                    </div>
+                    <p className="font-semibold text-stone-800">
+                      {b.unit.name} ({b.unit.location} &bull; {b.unit.unitCode})
+                    </p>
+                    <p className="text-xs text-stone-600">
+                      Guest: {b.guest.fullName} ({b.guest.email}) &bull;{' '}
+                      {b.quote.checkIn} to {b.quote.checkOut} ({b.quote.nights}{' '}
+                      nights)
+                    </p>
+                    <p className="text-sm font-bold text-[#dfa974]">
+                      Total Paid:{' '}
+                      {formatMoneyFromNGN(b.quote.totalAmountNGN, currency)}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+src/components/BookingModal.tsx
+'use client';
+
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookingRecord,
+  CurrencyCode,
+  GuestInfo,
+  PaymentGateway,
+  PropertyUnit,
+} from '@/types/booking';
+import {
+  calculateBookingQuote,
+  formatMoneyFromNGN,
+  isDateRangeAvailable,
+} from '@/lib/pricing';
+
+export type PickupRideOption =
+  | 'NONE'
+  | 'AIRPORT_PICKUP'
+  | 'ANY_LOCATION_PICKUP';
+
+const DEFAULT_GATEWAY: PaymentGateway = 'Flutterwave';
+const PENDING_CHECKOUT_STORAGE_KEY = 'abmato_pending_checkout';
+const CONFIRMED_BOOKINGS_STORAGE_KEY = 'abmato_confirmed_bookings';
+
+const PICKUP_RIDE_FEES_NGN: Record<PickupRideOption, number> = {
+  NONE: 0,
+  AIRPORT_PICKUP: 25000,
+  ANY_LOCATION_PICKUP: 15000,
+};
+
+const PICKUP_RIDE_LABELS: Record<PickupRideOption, string> = {
+  NONE: 'No Pickup Ride Needed',
+  AIRPORT_PICKUP: 'Airport Pickup Ride',
+  ANY_LOCATION_PICKUP: 'Any Location Pickup Ride (Station / Park / Address)',
+};
+
+const LOCATION_PHONES: Record<string, string> = {
+  Lagos: '09011883185',
+  Ogbomoso: '07041961027, 08160027749',
+  Ogbomosho: '07041961027, 08160027749',
+};
+
+interface BookingModalProps {
+  unit: PropertyUnit | null;
+  currency: CurrencyCode;
+  initialCheckIn: string;
+  initialCheckOut: string;
+  initialGuests: number;
+  onClose: () => void;
+  onBookingConfirmed: (record: BookingRecord) => void;
+}
+
+interface ModalDragOffset {
+  x: number;
+  y: number;
+}
+
+interface PendingCheckoutPayload {
+  unitId: string;
+  checkIn: string;
+  checkOut: string;
+  guests: number;
+  guest: GuestInfo;
+  quote: BookingRecord['quote'];
+  gateway: PaymentGateway;
+  paymentReference: string;
+  currency: CurrencyCode;
+  createdAt: string;
+}
+
+const GATEWAYS: Array<{
+  id: PaymentGateway;
+  label: string;
+  subtitle: string;
+}> = [
+  {
+    id: 'Flutterwave',
+    label: 'Flutterwave',
+    subtitle:
+      'Auto-selected • NGN & Global Cards, Bank Transfer, USSD & Mobile Money',
+  },
+];
+
+function persistConfirmedBookingToSession(record: BookingRecord) {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.sessionStorage.getItem(CONFIRMED_BOOKINGS_STORAGE_KEY);
+    const existing = raw ? (JSON.parse(raw) as BookingRecord[]) : [];
+    const filtered = Array.isArray(existing)
+      ? existing.filter(
+          (item) =>
+            item.bookingReference !== record.bookingReference &&
+            item.paymentReference !== record.paymentReference
+        )
+      : [];
+    window.sessionStorage.setItem(
+      CONFIRMED_BOOKINGS_STORAGE_KEY,
+      JSON.stringify([record, ...filtered].slice(0, 50))
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export default function BookingModal({
+  unit,
+  currency,
+  initialCheckIn,
+  initialCheckOut,
+  initialGuests,
+  onClose,
+  onBookingConfirmed,
+}: BookingModalProps) {
+  const [checkIn, setCheckIn] = useState(initialCheckIn);
+  const [checkOut, setCheckOut] = useState(initialCheckOut);
+  const [guests, setGuests] = useState(initialGuests);
+  const [gateway, setGateway] = useState<PaymentGateway>(DEFAULT_GATEWAY);
+
+  const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [country, setCountry] = useState('Nigeria');
+  const [specialRequests, setSpecialRequests] = useState('');
+
+  // Guest Pickup Ride Service State
+  const [pickupRide, setPickupRide] = useState<PickupRideOption>('NONE');
+  const [pickupPoint, setPickupPoint] = useState('');
+  const [pickupArrivalTime, setPickupArrivalTime] = useState('');
+
+  // Draggable Popup State
+  const [dragOffset, setDragOffset] = useState<ModalDragOffset>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const dragStartRef = useRef<{
+    pointerX: number;
+    pointerY: number;
+    originX: number;
+    originY: number;
+  } | null>(null);
+
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [confirmedRecord, setConfirmedRecord] = useState<BookingRecord | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (unit) {
+      setGateway(DEFAULT_GATEWAY);
+      setFormError(null);
+    }
+  }, [unit]);
+
+  // Verify and finalize reservation when returning from Flutterwave redirect
+  useEffect(() => {
+    if (!unit || typeof window === 'undefined') return;
+
+    const params = new URLSearchParams(window.location.search);
+    const paymentFlag = params.get('payment');
+    const txRefParam = params.get('tx_ref')?.trim() ?? '';
+    const txIdParam = params.get('transaction_id')?.trim() ?? '';
+    const statusParam = params.get('status')?.trim().toLowerCase() ?? '';
+
+    if (paymentFlag !== 'flutterwave' && !txRefParam && !txIdParam) {
+      return;
+    }
+
+    const rawPending = window.sessionStorage.getItem(
+      PENDING_CHECKOUT_STORAGE_KEY
+    );
+    if (!rawPending) return;
+
+    let pending: PendingCheckoutPayload | null = null;
+    try {
+      pending = JSON.parse(rawPending) as PendingCheckoutPayload;
+    } catch {
+      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      return;
+    }
+
+    if (!pending || pending.unitId !== unit.id) return;
+
+    const resolvedRef = txRefParam || pending.paymentReference;
+    if (!resolvedRef) return;
+
+    if (statusParam === 'cancelled' || statusParam === 'failed') {
+      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      setFormError(
+        'Flutterwave payment was not completed. No reservation was locked.'
+      );
+      return;
+    }
+
+    let cancelled = false;
+    setIsProcessing(true);
+    setFormError(null);
+
+    const finalizeAfterRedirect = async () => {
+      try {
+        const verifyRes = await fetch('/api/payments/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            gateway: DEFAULT_GATEWAY,
+            paymentReference: resolvedRef,
+            transactionId: txIdParam || undefined,
+            amountNGN: pending.quote.totalAmountNGN,
+            guestName: pending.guest.fullName,
+            guestEmail: pending.guest.email,
+            location: unit.location,
+            source: 'INITIAL_BOOKING',
+          }),
+        });
+
+        const verifyData = await verifyRes.json().catch(() => null);
+        if (cancelled) return;
+
+        if (!verifyRes.ok || !verifyData?.verified) {
+          setFormError(
+            verifyData?.error ||
+              'Flutterwave payment could not be verified yet.'
+          );
+          setIsProcessing(false);
+          return;
+        }
+
+        let finalRecord: BookingRecord = {
+          bookingReference: `ABM-2026-${Math.floor(
+            100000 + (Number(pending.quote.totalAmountNGN) % 899999)
+          )}`,
+          unit,
+          guest: pending.guest,
+          quote: pending.quote,
+          gateway: DEFAULT_GATEWAY,
+          paymentReference: resolvedRef,
+          status: 'CONFIRMED',
+          createdAt: pending.createdAt || new Date().toISOString(),
+        };
+
+        try {
+          const bookingRes = await fetch('/api/bookings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              unitId: unit.id,
+              checkIn: pending.checkIn,
+              checkOut: pending.checkOut,
+              guests: pending.guests,
+              guest: pending.guest,
+              gateway: DEFAULT_GATEWAY,
+              paymentReference: resolvedRef,
+              currency: pending.currency,
+              bookingSource: 'INITIAL_BOOKING',
+            }),
+          });
+          const bookingData = await bookingRes.json().catch(() => null);
+          if (bookingRes.ok && bookingData?.booking) {
+            finalRecord = bookingData.booking as BookingRecord;
+          }
+        } catch {
+          // Keep verified local confirmation record fallback
+        }
+
+        persistConfirmedBookingToSession(finalRecord);
+        window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('payment');
+        cleanUrl.searchParams.delete('status');
+        cleanUrl.searchParams.delete('tx_ref');
+        cleanUrl.searchParams.delete('transaction_id');
+        window.history.replaceState({}, '', cleanUrl.toString());
+
+        if (cancelled) return;
+        setIsProcessing(false);
+        setConfirmedRecord(finalRecord);
+        onBookingConfirmed(finalRecord);
+      } catch {
+        if (cancelled) return;
+        setFormError('Network error while verifying Flutterwave payment.');
+        setIsProcessing(false);
+      }
+    };
+
+    void finalizeAfterRedirect();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [unit, onBookingConfirmed]);
+
+  useEffect(() => {
+    if (!isDragging) return;
+
+    const handleWindowPointerMove = (e: PointerEvent) => {
+      const start = dragStartRef.current;
+      if (!start) return;
+      setDragOffset({
+        x: start.originX + (e.clientX - start.pointerX),
+        y: start.originY + (e.clientY - start.pointerY),
+      });
+    };
+
+    const handleWindowPointerUp = () => {
+      dragStartRef.current = null;
+      setIsDragging(false);
+    };
+
+    window.addEventListener('pointermove', handleWindowPointerMove);
+    window.addEventListener('pointerup', handleWindowPointerUp);
+    window.addEventListener('pointercancel', handleWindowPointerUp);
+
+    return () => {
+      window.removeEventListener('pointermove', handleWindowPointerMove);
+      window.removeEventListener('pointerup', handleWindowPointerUp);
+      window.removeEventListener('pointercancel', handleWindowPointerUp);
+    };
+  }, [isDragging]);
+
+  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.stopPropagation();
+    setIsDragging(true);
+    dragStartRef.current = {
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      originX: dragOffset.x,
+      originY: dragOffset.y,
+    };
+  };
+
+  const availability = useMemo(() => {
+    if (!unit) return { available: false, reason: 'No unit selected.' };
+    if (guests < 1 || guests > unit.maxGuests) {
+      return {
+        available: false,
+        reason: `Guest count must be between 1 and ${unit.maxGuests}.`,
+      };
+    }
+    return isDateRangeAvailable(unit, checkIn, checkOut);
+  }, [unit, checkIn, checkOut, guests]);
+
+  const pickupFeeNGN = PICKUP_RIDE_FEES_NGN[pickupRide];
+
+  const quote = useMemo(() => {
+    if (!unit) return null;
+    const baseQuote = calculateBookingQuote(unit, checkIn, checkOut, guests);
+    if (!baseQuote || pickupFeeNGN === 0) return baseQuote;
+    return {
+      ...baseQuote,
+      totalAmountNGN: Number(baseQuote.totalAmountNGN) + pickupFeeNGN,
+    };
+  }, [unit, checkIn, checkOut, guests, pickupFeeNGN]);
+
+  if (!unit || !quote) return null;
+
+  const totalNGN = Number(quote.totalAmountNGN);
+  const branchPhone =
+    LOCATION_PHONES[unit.location] ?? LOCATION_PHONES[unit.city] ?? '';
+
+  const composedRequests = (() => {
+    const parts: string[] = [];
+    if (pickupRide !== 'NONE') {
+      const details = [
+        PICKUP_RIDE_LABELS[pickupRide],
+        pickupPoint.trim() ? `Point: ${pickupPoint.trim()}` : '',
+        pickupArrivalTime.trim() ? `Arrival: ${pickupArrivalTime.trim()}` : '',
+      ]
+        .filter(Boolean)
+        .join(' • ');
+      parts.push(`[Pickup Service: ${details}]`);
+    }
+    if (specialRequests.trim()) {
+      parts.push(specialRequests.trim());
+    }
+    return parts.join(' | ') || undefined;
+  })();
+
+  const handleConfirmAndPay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+
+    const cleanName = fullName.trim();
+    const cleanEmail = email.trim();
+    const cleanPhone = phone.trim();
+
+    if (!availability.available) {
+      setFormError(availability.reason || 'Selected dates are unavailable.');
+      return;
+    }
+
+    if (!cleanName || !cleanEmail || !cleanPhone) {
+      setFormError(
+        'Please enter your full name, email address, and phone number.'
+      );
+      return;
+    }
+
+    if (pickupRide !== 'NONE' && !pickupPoint.trim()) {
+      setFormError(
+        'Please specify your pickup location (airport terminal or street/station address).'
+      );
+      return;
+    }
+
+    if (!Number.isFinite(totalNGN) || totalNGN <= 0) {
+      setFormError(
+        'Please select valid check-in and check-out dates so the booking total can be calculated.'
+      );
+      return;
+    }
+
+    setIsProcessing(true);
+
+    try {
+      const selectedGateway: PaymentGateway = DEFAULT_GATEWAY;
+      setGateway(selectedGateway);
+
+      const guestInfo: GuestInfo = {
+        fullName: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone,
+        country: country.trim() || 'Nigeria',
+        specialRequests: composedRequests,
+      };
+
+      const redirectUrl =
+        typeof window !== 'undefined'
+          ? `${window.location.origin}/?payment=flutterwave`
+          : undefined;
+
+      const initRes = await fetch('/api/payments/initialize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          gateway: selectedGateway,
+          amountNGN: totalNGN,
+          currency,
+          customerEmail: cleanEmail,
+          customerName: cleanName,
+          redirectUrl,
+        }),
+      });
+
+      const initData = await initRes.json().catch(() => null);
+      if (!initRes.ok) {
+        setFormError(
+          initData?.error || 'Could not initialize Flutterwave checkout.'
+        );
+        setIsProcessing(false);
+        return;
+      }
+
+      const paymentReference =
+        typeof initData?.paymentReference === 'string' &&
+        initData.paymentReference
+          ? initData.paymentReference
+          : `${selectedGateway.toUpperCase()}-TX-${Date.now()}`;
+
+      const authorizationUrl =
+        typeof initData?.authorizationUrl === 'string'
+          ? initData.authorizationUrl
+          : '';
+
+      if (!authorizationUrl) {
+        setFormError(
+          'Flutterwave hosted checkout link was not returned. Please try again.'
+        );
+        setIsProcessing(false);
+        return;
+      }
+
+      const pendingPayload: PendingCheckoutPayload = {
+        unitId: unit.id,
+        checkIn,
+        checkOut,
+        guests,
+        guest: guestInfo,
+        quote,
+        gateway: selectedGateway,
+        paymentReference,
+        currency,
+        createdAt: new Date().toISOString(),
+      };
+
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.setItem(
+          PENDING_CHECKOUT_STORAGE_KEY,
+          JSON.stringify(pendingPayload)
+        );
+        window.location.assign(authorizationUrl);
+      }
+    } catch {
+      setFormError('Network error while initializing Flutterwave payment.');
+      setIsProcessing(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+      <div
+        style={{
+          transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)`,
+        }}
+        className="bg-white rounded-xl max-w-4xl w-full shadow-2xl border border-stone-200 overflow-hidden my-8"
+      >
+        {/* Draggable Modal Header */}
+        <div
+          onPointerDown={handleHeaderPointerDown}
+          title="Drag header to move booking popup"
+          className={`bg-[#19191a] text-white px-6 py-4 flex items-center justify-between select-none touch-none ${
+            isDragging ? 'cursor-grabbing' : 'cursor-grab'
+          }`}
+        >
+          <div>
+            <span className="text-[11px] uppercase tracking-[0.2em] text-[#dfa974] font-semibold">
+              Abmato Vacation Home &bull; {unit.unitCode}
+              {branchPhone ? ` • Desk: ${branchPhone}` : ''} &bull; Drag to Move
+            </span>
+            <h2 className="font-serif text-xl sm:text-2xl font-bold">
+              {unit.name}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={onClose}
+            className="text-stone-300 hover:text-white text-2xl leading-none px-2 cursor-pointer"
+            aria-label="Close booking modal"
+          >
+            &times;
+          </button>
+        </div>
+
+        {confirmedRecord ? (
+          <div className="p-6 sm:p-8 space-y-6">
+            <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs uppercase tracking-wider font-bold text-emerald-700">
+                  Reservation &amp; Payment Confirmed
+                </p>
+                {pickupRide !== 'NONE' && (
+                  <span className="bg-amber-100 text-amber-900 border border-amber-300 text-xs font-bold px-3 py-1 rounded-full">
+                    Pickup Ride Requested ({PICKUP_RIDE_LABELS[pickupRide]})
+                  </span>
+                )}
+              </div>
+              <h3 className="font-serif text-2xl font-bold text-stone-900 mt-1">
+                Booking Reference: {confirmedRecord.bookingReference}
+              </h3>
+              <p className="text-sm text-stone-600 mt-1">
+                Payment processed via <strong>{confirmedRecord.gateway}</strong>{' '}
+                (Ref:{' '}
+                <span className="font-mono">
+                  {confirmedRecord.paymentReference}
+                </span>
+                ).
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm bg-stone-50 p-5 rounded-lg border border-stone-200">
+              <div>
+                <p className="text-stone-500">Guest</p>
+                <p className="font-semibold text-stone-900">
+                  {confirmedRecord.guest.fullName}
+                </p>
+                <p className="text-stone-600">{confirmedRecord.guest.email}</p>
+              </div>
+              <div>
+                <p className="text-stone-500">Stay Dates &amp; Guests</p>
+                <p className="font-semibold text-stone-900">
+                  {confirmedRecord.quote.checkIn} &rarr;{' '}
+                  {confirmedRecord.quote.checkOut} ({confirmedRecord.quote.nights}{' '}
+                  nights)
+                </p>
+                <p className="text-stone-600">
+                  {confirmedRecord.quote.guests} Guest(s)
+                </p>
+              </div>
+              <div>
+                <p className="text-stone-500">Property</p>
+                <p className="font-semibold text-stone-900">
+                  {confirmedRecord.unit.name} &mdash; {confirmedRecord.unit.city}
+                </p>
+                {branchPhone && (
+                  <p className="text-xs text-stone-500">Desk: {branchPhone}</p>
+                )}
+              </div>
+              <div>
+                <p className="text-stone-500">Total Paid</p>
+                <p className="text-lg font-bold text-[#dfa974]">
+                  {formatMoneyFromNGN(
+                    confirmedRecord.quote.totalAmountNGN,
+                    currency
+                  )}
+                </p>
+              </div>
+              {confirmedRecord.guest.specialRequests && (
+                <div className="sm:col-span-2 pt-2 border-t border-stone-200">
+                  <p className="text-stone-500">
+                    Pickup Request &amp; Special Notes
+                  </p>
+                  <p className="font-medium text-stone-900">
+                    {confirmedRecord.guest.specialRequests}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="bg-[#dfa974] hover:bg-[#c9925c] text-white font-semibold text-xs uppercase tracking-widest px-6 py-3 rounded transition"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form
+            onSubmit={handleConfirmAndPay}
+            className="p-6 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8"
+          >
+            {/* Left Column: Stay Dates, Guest Info & Payment Gateway */}
+            <div className="lg:col-span-7 space-y-6">
+              <p className="text-sm text-stone-600 leading-relaxed">
+                {unit.description}
+              </p>
+
+              {/* Dates & Guests */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold uppercase text-stone-600 mb-1">
+                    Check-In
+                  </label>
+                  <input
+                    type="date"
+                    value={checkIn}
+                    onChange={(e) => setCheckIn(e.target.value)}
+                    className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold uppercase text-stone-600 mb-1">
+                    Check-Out
+                  </label>
+                  <input
+                    type="date"
+                    value={checkOut}
+                    onChange={(e) => setCheckOut(e.target.value)}
+                    className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold uppercase text-stone-600 mb-1">
+                    Guests (Max {unit.maxGuests})
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={unit.maxGuests}
+                    value={guests}
+                    onChange={(e) => setGuests(Number(e.target.value) || 1)}
+                    className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                    required
+                  />
+                </div>
+              </div>
+
+              {/* Availability Status Banner */}
+              {availability.available ? (
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium px-4 py-2.5 rounded">
+                  &checkmark; Available for {quote.nights} night(s) from{' '}
+                  {checkIn} to {checkOut}.
+                </div>
+              ) : (
+                <div className="bg-red-50 border border-red-200 text-red-700 text-xs font-medium px-4 py-2.5 rounded">
+                  &times; {availability.reason}
+                </div>
+              )}
+
+              {/* Pickup Ride Service Selector */}
+              <div className="bg-stone-50 border border-stone-200 rounded-lg p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold uppercase text-stone-700">
+                    Pickup Ride Service
+                  </label>
+                  <span className="text-xs font-semibold text-[#dfa974]">
+                    {pickupFeeNGN > 0
+                      ? `Pickup Included (+${formatMoneyFromNGN(
+                          pickupFeeNGN,
+                          currency
+                        )})`
+                      : 'Optional'}
+                  </span>
+                </div>
+                <select
+                  value={pickupRide}
+                  onChange={(e) =>
+                    setPickupRide(e.target.value as PickupRideOption)
+                  }
+                  className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                >
+                  {(Object.keys(PICKUP_RIDE_LABELS) as PickupRideOption[]).map(
+                    (opt) => (
+                      <option key={opt} value={opt}>
+                        {PICKUP_RIDE_LABELS[opt]}
+                        {PICKUP_RIDE_FEES_NGN[opt] > 0
+                          ? ` (${formatMoneyFromNGN(
+                              PICKUP_RIDE_FEES_NGN[opt],
+                              currency
+                            )})`
+                          : ''}
+                      </option>
+                    )
+                  )}
+                </select>
+
+                {pickupRide !== 'NONE' && (
+                  <>
+                    <div className="bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold px-3 py-2 rounded">
+                      &#10003; Pickup request will be attached to this booking
+                      order.
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div>
+                        <label className="block text-xs font-semibold text-stone-600 mb-1">
+                          {pickupRide === 'AIRPORT_PICKUP'
+                            ? 'Airport / Terminal / Flight *'
+                            : 'Pickup Location / Address *'}
+                        </label>
+                        <input
+                          type="text"
+                          value={pickupPoint}
+                          onChange={(e) => setPickupPoint(e.target.value)}
+                          placeholder={
+                            pickupRide === 'AIRPORT_PICKUP'
+                              ? 'e.g., Lagos Airport / Abuja Airport'
+                              : 'e.g., Station, park, or street address'
+                          }
+                          className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-stone-600 mb-1">
+                          Arrival Time
+                        </label>
+                        <input
+                          type="time"
+                          value={pickupArrivalTime}
+                          onChange={(e) => setPickupArrivalTime(e.target.value)}
+                          className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Guest Details */}
+              <div className="space-y-4">
+                <h3 className="font-serif text-base font-bold text-stone-900 border-b border-stone-200 pb-2">
+                  Guest Details
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">
+                      Full Name *
+                    </label>
+                    <input
+                      type="text"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="e.g., Chioma Nwosu"
+                      className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">
+                      Email Address *
+                    </label>
+                    <input
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="guest@example.com"
+                      className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">
+                      Phone Number *
+                    </label>
+                    <input
+                      type="tel"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      placeholder="+234 800 000 0000"
+                      className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">
+                      Country / Region
+                    </label>
+                    <input
+                      type="text"
+                      value={country}
+                      onChange={(e) => setCountry(e.target.value)}
+                      className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-stone-600 mb-1">
+                    Special Requests (Late check-in, dietary notes, etc.)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={specialRequests}
+                    onChange={(e) => setSpecialRequests(e.target.value)}
+                    className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                  />
+                </div>
+              </div>
+
+              {/* Payment Gateway (Auto-Selected) */}
+              <div className="space-y-2.5">
+                <h3 className="font-serif text-base font-bold text-stone-900 border-b border-stone-200 pb-2">
+                  Payment Gateway
+                </h3>
+                <div className="grid grid-cols-1 gap-3">
+                  {GATEWAYS.map((item) => (
+                    <div
+                      key={item.id}
+                      aria-selected="true"
+                      className="text-left p-3.5 rounded-lg border border-[#dfa974] bg-amber-50/70 ring-1 ring-[#dfa974]"
+                    >
+                      <p className="font-bold text-sm text-stone-900">
+                        {item.label}
+                      </p>
+                      <p className="text-[11px] text-stone-500 mt-0.5 leading-snug">
+                        {item.subtitle}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Right Column: Live Price Breakdown & Pay CTA */}
+            <div className="lg:col-span-5 bg-stone-50 border border-stone-200 rounded-xl p-5 flex flex-col justify-between space-y-6">
+              <div className="space-y-4">
+                <img
+                  src={unit.heroImage}
+                  alt={unit.name}
+                  className="w-full h-40 object-cover rounded-lg"
+                />
+
+                <h3 className="font-serif text-lg font-bold text-stone-900">
+                  Price Breakdown ({currency})
+                </h3>
+
+                <div className="space-y-2.5 text-sm border-t border-b border-stone-200 py-4">
+                  <div className="flex justify-between text-stone-700">
+                    <span>
+                      {formatMoneyFromNGN(unit.nightlyRateNGN, currency)}{' '}
+                      &times; {quote.nights || 1} night(s)
+                    </span>
+                    <span className="font-medium">
+                      {formatMoneyFromNGN(quote.nightlySubtotalNGN, currency)}
+                    </span>
+                  </div>
+
+                  {pickupFeeNGN > 0 && (
+                    <div className="flex justify-between text-stone-700">
+                      <span>{PICKUP_RIDE_LABELS[pickupRide]}</span>
+                      <span className="font-medium">
+                        {formatMoneyFromNGN(pickupFeeNGN, currency)}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex justify-between text-stone-700">
+                    <span>Cleaning &amp; Housekeeping Fee</span>
+                    <span className="font-medium">
+                      {formatMoneyFromNGN(quote.cleaningFeeNGN, currency)}
+                    </span>
+                  </div>
+
+                  <div className="flex justify-between text-stone-700">
+                    <span>
+                      Service Fee ({Math.round(unit.serviceFeeRate * 100)}%)
+                    </span>
+                    <span className="font-medium">
+                      {formatMoneyFromNGN(quote.serviceFeeNGN, currency)}
+                    </span>
+                  </div>
+
+                  <div className="flex justify-between text-stone-700">
+                    <span>VAT &amp; Hospitality Tax (7.5%)</span>
+                    <span className="font-medium">
+                      {formatMoneyFromNGN(quote.taxNGN, currency)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-baseline justify-between">
+                  <span className="font-bold text-stone-900">Total Amount</span>
+                  <span className="text-2xl font-bold text-[#dfa974]">
+                    {formatMoneyFromNGN(quote.totalAmountNGN, currency)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                {formError && (
+                  <p className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded p-2.5">
+                    {formError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={!availability.available || isProcessing}
+                  className="w-full bg-[#dfa974] hover:bg-[#c9925c] disabled:bg-stone-300 disabled:cursor-not-allowed text-white font-semibold text-xs uppercase tracking-widest py-3.5 rounded transition shadow-sm"
+                >
+                  {isProcessing
+                    ? `Processing via ${gateway}...`
+                    : `Pay ${formatMoneyFromNGN(
+                        quote.totalAmountNGN,
+                        currency
+                      )} Now`}
+                </button>
+
+                <p className="text-[11px] text-center text-stone-500">
+                  Instant reservation lock upon Flutterwave payment confirmation
+                  with Abmato Vacation Home.
+                </p>
+              </div>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
+

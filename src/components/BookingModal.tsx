@@ -145,10 +145,11 @@ export default function BookingModal({
   );
 
   useEffect(() => {
-    if (unit) {
+    if (!unit) return;
+    queueMicrotask(() => {
       setGateway(DEFAULT_GATEWAY);
       setFormError(null);
-    }
+    });
   }, [unit]);
 
   // Verify and finalize reservation when returning from Flutterwave redirect
@@ -185,17 +186,20 @@ export default function BookingModal({
 
     if (statusParam === 'cancelled' || statusParam === 'failed') {
       window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
-      setFormError(
-        'Flutterwave payment was not completed. No reservation was locked.'
-      );
+      queueMicrotask(() => {
+        setFormError(
+          'Flutterwave payment was not completed. No reservation was locked.'
+        );
+      });
       return;
     }
 
     let cancelled = false;
-    setIsProcessing(true);
-    setFormError(null);
+    const activePending = pending;
 
     const finalizeAfterRedirect = async () => {
+      setIsProcessing(true);
+      setFormError(null);
       try {
         const verifyRes = await fetch('/api/payments/verify', {
           method: 'POST',
@@ -204,9 +208,9 @@ export default function BookingModal({
             gateway: DEFAULT_GATEWAY,
             paymentReference: resolvedRef,
             transactionId: txIdParam || undefined,
-            amountNGN: pending.quote.totalAmountNGN,
-            guestName: pending.guest.fullName,
-            guestEmail: pending.guest.email,
+            amountNGN: activePending.quote.totalAmountNGN,
+            guestName: activePending.guest.fullName,
+            guestEmail: activePending.guest.email,
             location: unit.location,
             source: 'INITIAL_BOOKING',
           }),
@@ -226,15 +230,15 @@ export default function BookingModal({
 
         let finalRecord: BookingRecord = {
           bookingReference: `ABM-2026-${Math.floor(
-            100000 + (Number(pending.quote.totalAmountNGN) % 899999)
+            100000 + (Number(activePending.quote.totalAmountNGN) % 899999)
           )}`,
           unit,
-          guest: pending.guest,
-          quote: pending.quote,
+          guest: activePending.guest,
+          quote: activePending.quote,
           gateway: DEFAULT_GATEWAY,
           paymentReference: resolvedRef,
           status: 'CONFIRMED',
-          createdAt: pending.createdAt || new Date().toISOString(),
+          createdAt: activePending.createdAt || new Date().toISOString(),
         };
 
         try {
@@ -243,13 +247,13 @@ export default function BookingModal({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               unitId: unit.id,
-              checkIn: pending.checkIn,
-              checkOut: pending.checkOut,
-              guests: pending.guests,
-              guest: pending.guest,
+              checkIn: activePending.checkIn,
+              checkOut: activePending.checkOut,
+              guests: activePending.guests,
+              guest: activePending.guest,
               gateway: DEFAULT_GATEWAY,
               paymentReference: resolvedRef,
-              currency: pending.currency,
+              currency: activePending.currency,
               bookingSource: 'INITIAL_BOOKING',
             }),
           });

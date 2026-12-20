@@ -63,21 +63,24 @@ async function tryLoadMenuFromMySql(): Promise<MenuChartItem[] | null> {
          ORDER BY department ASC, name ASC`
       );
       if (!Array.isArray(rows) || rows.length === 0) return null;
-      return rows.map((row: Record<string, unknown>) => ({
-        id: String(row.id),
-        department: String(row.department) as ServiceDepartment,
-        name: String(row.name),
-        priceNGN: Math.max(0, Number(row.price_ngn) || 0),
-        description: row.description ? String(row.description) : '',
-        isAvailable: Boolean(Number(row.is_available ?? 1)),
-        location: (row.location ? String(row.location) : 'ALL') as
-          | LocationName
-          | 'ALL',
-        updatedAt:
-          row.updated_at instanceof Date
-            ? row.updated_at.toISOString()
-            : String(row.updated_at),
-      }));
+      return rows.map((rawRow) => {
+        const row = rawRow as Record<string, unknown>;
+        return {
+          id: String(row.id),
+          department: String(row.department) as ServiceDepartment,
+          name: String(row.name),
+          priceNGN: Math.max(0, Number(row.price_ngn) || 0),
+          description: row.description ? String(row.description) : '',
+          isAvailable: Boolean(Number(row.is_available ?? 1)),
+          location: (row.location ? String(row.location) : 'ALL') as
+            | LocationName
+            | 'ALL',
+          updatedAt:
+            row.updated_at instanceof Date
+              ? row.updated_at.toISOString()
+              : String(row.updated_at),
+        };
+      });
     } finally {
       await conn.end();
     }

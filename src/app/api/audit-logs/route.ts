@@ -80,19 +80,22 @@ async function tryLoadAuditLogsFromMySql(
 
       if (!Array.isArray(rows) || rows.length === 0) return null;
 
-      return rows.map((row: Record<string, unknown>) => ({
-        id: String(row.id),
-        actorEmail: String(row.actor_email),
-        actorRole: String(row.actor_role) as StaffRole | 'SYSTEM',
-        action: String(row.action),
-        entityType: String(row.entity_type) as AuditLogEntry['entityType'],
-        entityId: String(row.entity_id),
-        details: String(row.details),
-        createdAt:
-          row.created_at instanceof Date
-            ? row.created_at.toISOString()
-            : String(row.created_at),
-      }));
+      return rows.map((rawRow) => {
+        const row = rawRow as Record<string, unknown>;
+        return {
+          id: String(row.id),
+          actorEmail: String(row.actor_email),
+          actorRole: String(row.actor_role) as StaffRole | 'SYSTEM',
+          action: String(row.action),
+          entityType: String(row.entity_type) as AuditLogEntry['entityType'],
+          entityId: String(row.entity_id),
+          details: String(row.details),
+          createdAt:
+            row.created_at instanceof Date
+              ? row.created_at.toISOString()
+              : String(row.created_at),
+        };
+      });
     } finally {
       await conn.end();
     }

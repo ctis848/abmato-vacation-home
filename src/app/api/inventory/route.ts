@@ -111,20 +111,23 @@ async function tryLoadInventoryFromMySql(
 
       if (!Array.isArray(rows) || rows.length === 0) return null;
 
-      return rows.map((row: Record<string, unknown>) => ({
-        id: String(row.id),
-        sku: String(row.sku),
-        name: String(row.name),
-        department: String(row.department) as InventoryItem['department'],
-        location: String(row.location) as LocationName,
-        quantity: Number(row.quantity),
-        reorderLevel: Number(row.reorder_level),
-        unitLabel: String(row.unit_label),
-        updatedAt:
-          row.updated_at instanceof Date
-            ? row.updated_at.toISOString()
-            : String(row.updated_at),
-      }));
+      return rows.map((rawRow) => {
+        const row = rawRow as Record<string, unknown>;
+        return {
+          id: String(row.id),
+          sku: String(row.sku),
+          name: String(row.name),
+          department: String(row.department) as InventoryItem['department'],
+          location: String(row.location) as LocationName,
+          quantity: Number(row.quantity),
+          reorderLevel: Number(row.reorder_level),
+          unitLabel: String(row.unit_label),
+          updatedAt:
+            row.updated_at instanceof Date
+              ? row.updated_at.toISOString()
+              : String(row.updated_at),
+        };
+      });
     } finally {
       await conn.end();
     }

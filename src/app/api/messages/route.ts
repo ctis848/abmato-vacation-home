@@ -60,20 +60,23 @@ async function tryLoadMessagesFromMySql(): Promise<
          ORDER BY created_at DESC`
       );
       if (!Array.isArray(rows) || rows.length === 0) return null;
-      return rows.map((row: Record<string, unknown>) => ({
-        id: String(row.id),
-        senderEmail: String(row.sender_email),
-        senderName: String(row.sender_name),
-        senderRole: String(row.sender_role) as StaffRole | 'SYSTEM',
-        recipientEmail: String(row.recipient_email),
-        location: String(row.location) as LocationName | 'ALL',
-        subject: String(row.subject),
-        body: String(row.body),
-        createdAt:
-          row.created_at instanceof Date
-            ? row.created_at.toISOString()
-            : String(row.created_at),
-      }));
+      return rows.map((rawRow) => {
+        const row = rawRow as Record<string, unknown>;
+        return {
+          id: String(row.id),
+          senderEmail: String(row.sender_email),
+          senderName: String(row.sender_name),
+          senderRole: String(row.sender_role) as StaffRole | 'SYSTEM',
+          recipientEmail: String(row.recipient_email),
+          location: String(row.location) as LocationName | 'ALL',
+          subject: String(row.subject),
+          body: String(row.body),
+          createdAt:
+            row.created_at instanceof Date
+              ? row.created_at.toISOString()
+              : String(row.created_at),
+        };
+      });
     } finally {
       await conn.end();
     }

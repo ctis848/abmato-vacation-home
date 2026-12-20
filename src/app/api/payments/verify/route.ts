@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { PaymentGateway } from '@/types/booking';
 import { recordPaymentLog } from '@/app/api/payments/log/route';
+import { settleFlutterwavePaymentInMySql } from '@/lib/pms/settleFlutterwavePayment';
 
 const VALID_GATEWAYS: ReadonlySet<PaymentGateway> = new Set(['Flutterwave']);
 const REFERENCE_REGEX = /^[A-Za-z0-9._-]{4,160}$/;
@@ -197,11 +198,27 @@ export async function POST(request: NextRequest) {
         : transactionId || null;
 
     const verifiedAt = new Date().toISOString();
+    const logSource = body.source ?? 'VERIFY_CALLBACK';
+
+    const settlement = await settleFlutterwavePaymentInMySql({
+      paymentReference,
+      transactionId: resolvedTxId,
+      bookingReference: body.bookingReference ?? null,
+      amountNGN: settledAmountNGN,
+      currency: 'NGN',
+      channel: tx.payment_type ?? null,
+      gatewayStatus: 'SUCCESS',
+      source: 'VERIFY_CALLBACK',
+      guestName: body.guestName ?? null,
+      guestEmail: body.guestEmail ?? null,
+      location: body.location ?? null,
+    });
+
     recordPaymentLog({
       id: `PAYLOG-${crypto.randomUUID()}`,
       paymentReference,
-      bookingReference: body.bookingReference ?? null,
-      source: body.source ?? 'VERIFY_CALLBACK',
+      bookingReference: settlement.bookingReference ?? body.bookingReference ?? null,
+      source: logSource,
       gateway: 'Flutterwave',
       channel: tx.payment_type ?? null,
       amountNGN: Math.round(settledAmountNGN),
@@ -222,6 +239,7 @@ export async function POST(request: NextRequest) {
         transactionId: resolvedTxId,
         amountNGN: settledAmountNGN,
         verifiedAt,
+        settlement,
       },
       200
     );

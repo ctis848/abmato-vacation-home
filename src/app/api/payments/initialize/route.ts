@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import mysql from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import { CurrencyCode, PaymentGateway } from '@/types/booking';
 import { convertFromNGN } from '@/lib/pricing';
@@ -14,6 +16,33 @@ const VALID_CURRENCIES: ReadonlySet<CurrencyCode> = new Set([
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const FLUTTERWAVE_TIMEOUT_MS = 15_000;
 
+let dbPool: mysql.Pool | null = null;
+
+function getDbPool(): mysql.Pool | null {
+  const host = process.env.DATABASE_HOST;
+  const user = process.env.DATABASE_USER;
+  const password = process.env.DATABASE_PASSWORD;
+  const database = process.env.DATABASE_NAME;
+  if (!host || !user || !database) return null;
+
+  if (!dbPool) {
+    dbPool = mysql.createPool({
+      host,
+      port: Number(process.env.DATABASE_PORT || 3306),
+      user,
+      password,
+      database,
+      waitForConnections: true,
+      connectionLimit: 5,
+      ssl:
+        process.env.DATABASE_SSL === 'true'
+          ? { rejectUnauthorized: false }
+          : undefined,
+    });
+  }
+  return dbPool;
+}
+
 interface InitializePaymentRequest {
   gateway?: PaymentGateway;
   amountNGN?: number;
@@ -22,6 +51,17 @@ interface InitializePaymentRequest {
   customerName?: string;
   bookingReference?: string;
   redirectUrl?: string;
+}
+
+interface BookingHoldRow extends RowDataPacket {
+  id: number;
+  booking_reference: string;
+  status: string;
+  guest_email: string | null;
+  guest_full_name: string | null;
+  total_amount_ngn: number | string | null;
+  display_currency: string | null;
+  grand_total_minor: number | string | null;
 }
 
 function getFlutterwaveSecretKey(): string | null {
@@ -62,6 +102,56 @@ function sanitizeReferenceSegment(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'STAY';
 }
 
+async function bindPaymentReferenceToBooking(params: {
+  bookingId: number;
+  txRef: string;
+  gateway: PaymentGateway;
+  currency: CurrencyCode;
+  amountNGN: number;
+  chargedAmount: number;
+}): Promise<void> {
+  const pool = getDbPool();
+  if (!pool) return;
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const [existing] = await conn.query<RowDataPacket[]>(
+      `SELECT id FROM payment_transactions WHERE payment_reference = ? LIMIT 1`,
+      [params.txRef]
+    );
+
+    if (existing.length === 0) {
+      await conn.execute<ResultSetHeader>(
+        `INSERT INTO payment_transactions (
+           booking_id, payment_reference, gateway, currency,
+           amount_ngn, charged_amount, gateway_status
+         ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING')`,
+        [
+          params.bookingId,
+          params.txRef,
+          params.gateway,
+          params.currency,
+          params.amountNGN,
+          params.chargedAmount,
+        ]
+      );
+    }
+
+    await conn.commit();
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch {
+      // Ignore rollback error
+    }
+    console.error('[payments/initialize] bindPaymentReferenceToBooking failed:', err);
+  } finally {
+    conn.release();
+  }
+}
+
 export async function POST(request: NextRequest) {
   let body: InitializePaymentRequest;
   try {
@@ -89,7 +179,56 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const amountNGN = Number(body.amountNGN);
+  const bookingReference = body.bookingReference?.trim().toUpperCase().slice(0, 64) ?? '';
+  let bookingHold: BookingHoldRow | null = null;
+
+  const pool = getDbPool();
+  if (bookingReference && pool) {
+    try {
+      const [rows] = await pool.query<BookingHoldRow[]>(
+        `SELECT b.id, b.booking_reference, b.status, b.guest_email,
+                b.guest_full_name, b.total_amount_ngn, b.display_currency,
+                bps.grand_total_minor
+         FROM bookings b
+         LEFT JOIN booking_price_snapshots bps ON bps.booking_id = b.id
+         WHERE b.booking_reference = ?
+         LIMIT 1`,
+        [bookingReference]
+      );
+
+      if (rows.length > 0) {
+        bookingHold = rows[0];
+        if (
+          bookingHold.status === 'CANCELLED' ||
+          bookingHold.status === 'COMPLETED'
+        ) {
+          return NextResponse.json(
+            {
+              error: `Booking ${bookingReference} is ${bookingHold.status} and cannot accept payment.`,
+            },
+            { status: 409 }
+          );
+        }
+      }
+    } catch (err) {
+      console.error('[payments/initialize] booking lookup failed:', err);
+    }
+  }
+
+  const snapshotAmountNGN =
+    bookingHold?.grand_total_minor !== null &&
+    bookingHold?.grand_total_minor !== undefined
+      ? Number(bookingHold.grand_total_minor) / 100
+      : bookingHold?.total_amount_ngn !== null &&
+        bookingHold?.total_amount_ngn !== undefined
+      ? Number(bookingHold.total_amount_ngn)
+      : null;
+
+  const amountNGN =
+    snapshotAmountNGN !== null && snapshotAmountNGN > 0
+      ? snapshotAmountNGN
+      : Number(body.amountNGN);
+
   if (!Number.isFinite(amountNGN) || amountNGN <= 0) {
     return NextResponse.json(
       { error: 'Amount in NGN must be greater than zero.' },
@@ -97,7 +236,8 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const customerEmail = body.customerEmail?.trim() ?? '';
+  const customerEmail =
+    body.customerEmail?.trim() || bookingHold?.guest_email?.trim() || '';
   if (!EMAIL_REGEX.test(customerEmail)) {
     return NextResponse.json(
       { error: 'A valid customer email address is required.' },
@@ -105,18 +245,31 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const customerName =
-    (body.customerName?.trim() || 'Abmato Guest').slice(0, 120);
-  const bookingReference = body.bookingReference?.trim().slice(0, 64) ?? '';
+  const customerName = (
+    body.customerName?.trim() ||
+    bookingHold?.guest_full_name?.trim() ||
+    'Abmato Guest'
+  ).slice(0, 120);
+
+  const rawCurrency = (body.currency || bookingHold?.display_currency) as
+    | CurrencyCode
+    | undefined;
   const currency: CurrencyCode =
-    body.currency && VALID_CURRENCIES.has(body.currency)
-      ? body.currency
-      : 'NGN';
+    rawCurrency && VALID_CURRENCIES.has(rawCurrency) ? rawCurrency : 'NGN';
 
   const roundedAmountNGN = Math.round(amountNGN);
   const chargedAmount = convertFromNGN(roundedAmountNGN, currency);
   const refSegment = sanitizeReferenceSegment(bookingReference);
-  const txRef = `FLW-${roundedAmountNGN}-${currency}-${refSegment}-${crypto.randomUUID()}`;
+
+  const headerKey = request.headers.get('idempotency-key')?.trim();
+  const txRef = headerKey
+    ? `FLW-${roundedAmountNGN}-${currency}-${refSegment}-${crypto
+        .createHash('sha256')
+        .update(`${bookingReference}:${headerKey}`)
+        .digest('hex')
+        .slice(0, 16)}`
+    : `FLW-${roundedAmountNGN}-${currency}-${refSegment}-${crypto.randomUUID()}`;
+
   const redirectUrl = getSafeRedirectUrl(request, body.redirectUrl);
 
   try {
@@ -177,6 +330,17 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    if (bookingHold) {
+      await bindPaymentReferenceToBooking({
+        bookingId: Number(bookingHold.id),
+        txRef,
+        gateway,
+        currency,
+        amountNGN: roundedAmountNGN,
+        chargedAmount,
+      });
+    }
+
     return NextResponse.json(
       {
         initialized: true,
@@ -189,6 +353,7 @@ export async function POST(request: NextRequest) {
         currency,
         customerEmail,
         bookingReference: bookingReference || null,
+        boundToHold: Boolean(bookingHold),
       },
       { status: 200 }
     );

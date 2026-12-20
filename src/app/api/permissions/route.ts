@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import mysql from 'mysql2/promise';
 import { StaffRole } from '@/types/booking';
 import {
   ALL_RBAC_PERMISSIONS,
@@ -9,10 +10,147 @@ import {
 } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
 
+let pool: mysql.Pool | null = null;
+
+function getDbPool(): mysql.Pool | null {
+  const host = process.env.DATABASE_HOST;
+  const user = process.env.DATABASE_USER;
+  const password = process.env.DATABASE_PASSWORD;
+  const database = process.env.DATABASE_NAME;
+  if (!host || !user || !database) return null;
+
+  if (!pool) {
+    pool = mysql.createPool({
+      host,
+      port: Number(process.env.DATABASE_PORT || 3306),
+      user,
+      password,
+      database,
+      waitForConnections: true,
+      connectionLimit: 5,
+      ssl:
+        process.env.DATABASE_SSL === 'true'
+          ? { rejectUnauthorized: false }
+          : undefined,
+    });
+  }
+  return pool;
+}
+
+async function ensureRolePermissionsTable(db: mysql.Pool) {
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS role_permissions (
+      role_name VARCHAR(40) NOT NULL,
+      permission_key VARCHAR(64) NOT NULL,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      PRIMARY KEY (role_name, permission_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  `);
+}
+
+async function loadMatrixFromMySql(): Promise<{
+  roles: Record<StaffRole, RbacPermission[]>;
+  loadedFromDatabase: boolean;
+}> {
+  const baseMatrix = getRolePermissionsMatrix();
+  const merged: Record<StaffRole, RbacPermission[]> = {
+    ...baseMatrix,
+    SUPER_ADMIN: [...ALL_RBAC_PERMISSIONS],
+  };
+
+  const db = getDbPool();
+  if (!db) {
+    return { roles: merged, loadedFromDatabase: false };
+  }
+
+  try {
+    await ensureRolePermissionsTable(db);
+    const [rows] = await db.query<mysql.RowDataPacket[]>(
+      'SELECT role_name, permission_key FROM role_permissions'
+    );
+
+    const grouped = new Map<
+      Exclude<StaffRole, 'SUPER_ADMIN'>,
+      Set<RbacPermission>
+    >();
+    for (const r of CONFIGURABLE_STAFF_ROLES) {
+      grouped.set(r, new Set<RbacPermission>());
+    }
+
+    for (const row of rows) {
+      const roleName = String(row.role_name) as Exclude<StaffRole, 'SUPER_ADMIN'>;
+      const permKey = String(row.permission_key) as RbacPermission;
+      if (
+        CONFIGURABLE_STAFF_ROLES.includes(roleName) &&
+        ALL_RBAC_PERMISSIONS.includes(permKey)
+      ) {
+        grouped.get(roleName)?.add(permKey);
+      }
+    }
+
+    for (const roleName of CONFIGURABLE_STAFF_ROLES) {
+      const perms = Array.from(grouped.get(roleName) ?? []);
+      merged[roleName] = perms;
+      setRolePermissionsForRole(roleName, perms);
+    }
+
+    return { roles: merged, loadedFromDatabase: true };
+  } catch (err) {
+    console.error('[permissions] loadMatrixFromMySql failed:', err);
+    return { roles: merged, loadedFromDatabase: false };
+  }
+}
+
+async function persistRolePermissionsToMySql(
+  role: Exclude<StaffRole, 'SUPER_ADMIN'>,
+  permissions: RbacPermission[]
+): Promise<boolean> {
+  const db = getDbPool();
+  if (!db) return false;
+
+  const conn = await db.getConnection();
+  try {
+    await ensureRolePermissionsTable(db);
+    await conn.beginTransaction();
+
+    await conn.execute('DELETE FROM role_permissions WHERE role_name = ?', [
+      role,
+    ]);
+
+    if (permissions.length > 0) {
+      const placeholders = permissions.map(() => '(?, ?)').join(', ');
+      const values: string[] = [];
+      for (const perm of permissions) {
+        values.push(role, perm);
+      }
+      await conn.execute(
+        `INSERT INTO role_permissions (role_name, permission_key) VALUES ${placeholders}`,
+        values
+      );
+    }
+
+    await conn.commit();
+    return true;
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch {
+      // Ignore rollback errors
+    }
+    console.error('[permissions] persistRolePermissionsToMySql failed:', err);
+    return false;
+  } finally {
+    conn.release();
+  }
+}
+
 export async function GET() {
+  const { roles, loadedFromDatabase } = await loadMatrixFromMySql();
+
   return NextResponse.json(
     {
-      roles: getRolePermissionsMatrix(),
+      roles,
+      loadedFromDatabase,
       configurableRoles: CONFIGURABLE_STAFF_ROLES,
       availablePermissions: ALL_RBAC_PERMISSIONS,
     },
@@ -39,7 +177,9 @@ export async function PATCH(request: NextRequest) {
         action: 'RBAC_DENIED_PERMISSION_CONFIG',
         entityType: 'STAFF',
         entityId: body.role ?? 'ROLE_PERMISSIONS',
-        details: `Blocked permission matrix update by role ${actorRole ?? 'NONE'}. Only SUPER_ADMIN can configure user permission levels.`,
+        details: `Blocked permission matrix update by role ${
+          actorRole ?? 'NONE'
+        }. Only SUPER_ADMIN can configure user permission levels.`,
       });
       return NextResponse.json(
         {
@@ -67,30 +207,42 @@ export async function PATCH(request: NextRequest) {
     }
 
     const nextPermissions = Array.isArray(body.permissions)
-      ? body.permissions.filter((p): p is RbacPermission =>
-          ALL_RBAC_PERMISSIONS.includes(p)
+      ? Array.from(
+          new Set<RbacPermission>(
+            body.permissions.filter((p): p is RbacPermission =>
+              ALL_RBAC_PERMISSIONS.includes(p)
+            )
+          )
         )
       : [];
 
-    const updatedMatrix = setRolePermissionsForRole(
-      targetRole as Exclude<StaffRole, 'SUPER_ADMIN'>,
+    const roleKey = targetRole as Exclude<StaffRole, 'SUPER_ADMIN'>;
+
+    const persistedToDatabase = await persistRolePermissionsToMySql(
+      roleKey,
       nextPermissions
     );
+
+    setRolePermissionsForRole(roleKey, nextPermissions);
+
+    const { roles: updatedMatrix } = await loadMatrixFromMySql();
+    updatedMatrix[roleKey] = nextPermissions;
 
     recordAuditLog({
       actorEmail,
       actorRole: 'SUPER_ADMIN',
       action: 'ROLE_PERMISSIONS_UPDATED',
       entityType: 'STAFF',
-      entityId: targetRole,
-      details: `Updated ${targetRole} permissions to: ${
+      entityId: roleKey,
+      details: `Updated ${roleKey} permissions to: ${
         nextPermissions.length > 0 ? nextPermissions.join(', ') : 'NONE'
       }.`,
     });
 
     return NextResponse.json(
       {
-        message: `Updated permission level for ${targetRole}.`,
+        message: `Updated permission level for ${roleKey}.`,
+        persistedToDatabase,
         roles: updatedMatrix,
       },
       { status: 200 }
