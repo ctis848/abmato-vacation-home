@@ -9,7 +9,7 @@ import {
   useGlobalStaffMessenger,
 } from '@/components/GlobalStaffMessengerProvider';
 import { FloatingInternalMessage } from '@/components/InternalMessengerToast';
-import { ABMATO_LOCATIONS, ABMATO_PROPERTIES } from '@/data/properties';
+import { ABMATO_PROPERTIES } from '@/data/properties';
 import { formatMoneyFromNGN } from '@/lib/pricing';
 import {
   ALL_RBAC_PERMISSIONS,
@@ -395,9 +395,20 @@ const STAFF_ROLES: StaffRole[] = [
 
 const PERMISSION_MATRIX_STORAGE_KEY = 'abmato_role_permissions_matrix';
 const SCHEDULED_RATES_STORAGE_KEY = 'abmato_scheduled_room_rates_v1';
+const FETCH_TIMEOUT_MS = 12000;
 
 function normalizeToken(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 function readStoredRoleMatrix(): Record<StaffRole, RbacPermission[]> {
@@ -510,7 +521,7 @@ export default function AdminBookingsPage() {
   const [editingMenuId, setEditingMenuId] = useState<string | null>(null);
   const [menuNotice, setMenuNotice] = useState<string | null>(null);
 
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [, setIsLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [searchTerm, setSearchTerm] = useState<string>('');
@@ -525,7 +536,37 @@ export default function AdminBookingsPage() {
   const [loginSubmitting, setLoginSubmitting] = useState<boolean>(false);
   const [loginMessage, setLoginMessage] = useState<string | null>(null);
 
+  const [authMode, setAuthMode] = useState<'LOGIN' | 'FORGOT'>('LOGIN');
+  const [resetEmail, setResetEmail] = useState<string>('');
+  const [resetToken, setResetToken] = useState<string>('');
+  const [resetNewPassword, setResetNewPassword] = useState<string>('');
+  const [resetStep, setResetStep] = useState<'REQUEST' | 'VERIFY'>('REQUEST');
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
+  const [resetBusy, setResetBusy] = useState<boolean>(false);
+
   const [staffUsers, setStaffUsers] = useState<StaffUser[]>([]);
+  const [newStaffName, setNewStaffName] = useState<string>('');
+  const [newStaffEmail, setNewStaffEmail] = useState<string>('');
+  const [newStaffPassword, setNewStaffPassword] = useState<string>('');
+  const [newStaffRole, setNewStaffRole] = useState<StaffRole>('RECEPTIONIST');
+  const [newStaffLocation, setNewStaffLocation] = useState<LocationName | 'ALL'>('Abuja');
+
+  const [editingStaff, setEditingStaff] = useState<StaffUser | null>(null);
+  const [editStaffName, setEditStaffName] = useState<string>('');
+  const [editStaffEmail, setEditStaffEmail] = useState<string>('');
+  const [editStaffRole, setEditStaffRole] = useState<StaffRole>('RECEPTIONIST');
+  const [editStaffLocation, setEditStaffLocation] = useState<LocationName | 'ALL'>('Abuja');
+  const [editStaffActive, setEditStaffActive] = useState<boolean>(true);
+
+  const [passwordTargetUser, setPasswordTargetUser] = useState<StaffUser | null>(null);
+  const [nextStaffPassword, setNextStaffPassword] = useState<string>('');
+  const [staffNotice, setStaffNotice] = useState<string | null>(null);
+  const [staffError, setStaffError] = useState<string | null>(null);
+  const [creatingStaff, setCreatingStaff] = useState<boolean>(false);
+  const [updatingStaff, setUpdatingStaff] = useState<boolean>(false);
+  const [passwordBusy, setPasswordBusy] = useState<boolean>(false);
+  const [deletingStaffId, setDeletingStaffId] = useState<string | null>(null);
+
   const [internalMessages, setInternalMessages] = useState<FloatingInternalMessage[]>([]);
   const [chatUserFilter, setChatUserFilter] = useState<string>('all');
   const [msgRecipient, setMsgRecipient] = useState<string>('ALL_STAFF');
@@ -588,6 +629,9 @@ export default function AdminBookingsPage() {
   const [poAmountNGN, setPoAmountNGN] = useState<string>('0');
 
   const [activePage, setActivePage] = useState<AdminPageId>('rooms');
+  const loadedTabsRef = useRef<Set<AdminPageId>>(new Set());
+
+  const isSuperAdmin = activeStaff?.role === 'SUPER_ADMIN';
 
   const hasNamedPermission = useCallback(
     (permissionName: string): boolean => {
@@ -702,11 +746,10 @@ export default function AdminBookingsPage() {
         setSessionChecked(true);
       }
     };
-    const timer = window.setTimeout(applySession, 0);
+    applySession();
     window.addEventListener(STAFF_SESSION_EVENT, applySession);
     window.addEventListener('storage', applySession);
     return () => {
-      window.clearTimeout(timer);
       window.removeEventListener(STAFF_SESSION_EVENT, applySession);
       window.removeEventListener('storage', applySession);
     };
@@ -715,7 +758,7 @@ export default function AdminBookingsPage() {
   const loadBookings = useCallback(async () => {
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/bookings', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/bookings', { cache: 'no-store' });
       const data = await res.json();
       if (!res.ok) {
         setErrorMsg(data.error || 'Failed to load reservations.');
@@ -732,7 +775,7 @@ export default function AdminBookingsPage() {
 
   const loadPaymentLogs = useCallback(async () => {
     try {
-      const res = await fetch('/api/payments/log', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/payments/log', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.logs)) setPaymentLogs(data.logs as PaymentLogEntry[]);
@@ -744,7 +787,7 @@ export default function AdminBookingsPage() {
 
   const loadUnits = useCallback(async () => {
     try {
-      const res = await fetch('/api/properties', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/properties', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.units) && data.units.length > 0) {
@@ -758,7 +801,7 @@ export default function AdminBookingsPage() {
 
   const loadServiceRequests = useCallback(async () => {
     try {
-      const res = await fetch('/api/service-requests', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/service-requests', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.requests)) {
@@ -772,7 +815,7 @@ export default function AdminBookingsPage() {
 
   const loadMenuChart = useCallback(async () => {
     try {
-      const res = await fetch('/api/menu-chart?includeUnavailable=true', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/menu-chart?includeUnavailable=true', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.items)) setMenuChartItems(data.items as MenuChartItem[]);
@@ -784,7 +827,7 @@ export default function AdminBookingsPage() {
 
   const loadInternalMessages = useCallback(async () => {
     try {
-      const res = await fetch('/api/messages', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/messages', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.messages)) {
@@ -796,24 +839,42 @@ export default function AdminBookingsPage() {
     }
   }, []);
 
-  const loadStaffInventoryAndLogs = useCallback(async () => {
+  const loadStaffUsers = useCallback(async () => {
     try {
-      const [staffRes, invRes, logRes] = await Promise.all([
-        fetch('/api/staff', { cache: 'no-store' }),
-        fetch('/api/inventory', { cache: 'no-store' }),
-        fetch('/api/audit-logs', { cache: 'no-store' }),
-      ]);
-      if (staffRes.ok) {
-        const sData = await staffRes.json();
-        if (Array.isArray(sData.users)) setStaffUsers(sData.users);
+      const res = await fetchWithTimeout('/api/staff', { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.users)) {
+        setStaffUsers(data.users as StaffUser[]);
+        return true;
       }
-      if (invRes.ok) {
-        const iData = await invRes.json();
-        if (Array.isArray(iData.items)) setInventoryItems(iData.items as InventoryRowWithPrice[]);
+      if (!res.ok) {
+        setStaffError(data.error || `Could not reload staff list (${res.status}).`);
       }
-      if (logRes.ok) {
-        const lData = await logRes.json();
-        if (Array.isArray(lData.logs)) setAuditLogs(lData.logs);
+      return false;
+    } catch {
+      setStaffError('Timed out reloading staff list.');
+      return false;
+    }
+  }, []);
+
+  const loadInventory = useCallback(async () => {
+    try {
+      const res = await fetchWithTimeout('/api/inventory', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.items)) setInventoryItems(data.items as InventoryRowWithPrice[]);
+      }
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const loadAuditLogs = useCallback(async () => {
+    try {
+      const res = await fetchWithTimeout('/api/audit-logs', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.logs)) setAuditLogs(data.logs);
       }
     } catch {
       // Ignore
@@ -822,7 +883,7 @@ export default function AdminBookingsPage() {
 
   const loadPurchaseData = useCallback(async () => {
     try {
-      const res = await fetch('/api/purchase', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/purchase', { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data.itemList)) setStockItemList(data.itemList as StockItemCatalogEntry[]);
@@ -841,40 +902,135 @@ export default function AdminBookingsPage() {
     try {
       const headers: Record<string, string> = {};
       if (workerSecretInput.trim()) headers['x-worker-secret'] = workerSecretInput.trim();
-      const res = await fetch('/api/pms/ledger-summary?limit=25', { cache: 'no-store', headers });
+      const res = await fetchWithTimeout('/api/pms/ledger-summary?limit=25', { cache: 'no-store', headers });
       if (res.ok) setLedgerSummary((await res.json()) as LedgerSummaryPayload);
     } catch {
       // Ignore
     }
   }, [workerSecretInput]);
 
-  const refreshAllAdminData = useCallback(() => {
-    void loadBookings();
-    void loadPaymentLogs();
-    void loadUnits();
-    void loadServiceRequests();
-    void loadMenuChart();
-    void loadInternalMessages();
-    void loadStaffInventoryAndLogs();
-    void loadPurchaseData();
-    void loadLedgerSummary();
+  const sidebarPages = useMemo(() => {
+    const badgeMap: Partial<Record<AdminPageId, string>> = {
+      rooms: `${units.length}`,
+      restrictions: 'Rules',
+      channels: 'OTA',
+      housekeeping: `${units.length}`,
+      fx: currency,
+      finance: ledgerSummary ? `${ledgerSummary.totals.driftedCount} Drift` : 'Ledger',
+      outbox: ledgerSummary ? `${ledgerSummary.outbox.pending} Q` : 'Workers',
+      audit: `${auditLogs.length}`,
+      inventory: `${inventoryItems.length}`,
+      bookings: `${bookings.length}`,
+      'payment-log': `${paymentLogs.length}`,
+      service: `${serviceRequests.length}`,
+      'menu-chart': `${menuChartItems.length}`,
+      purchase: `${purchaseOrders.length}`,
+      staff: `${staffUsers.length}`,
+      messages: `${internalMessages.length}`,
+      permissions: 'RBAC',
+    };
+    return ADMIN_PAGE_DEFINITIONS.filter((p) => isPagePermitted(p.id)).map((p) => ({
+      ...p,
+      badge: badgeMap[p.id],
+    }));
   }, [
-    loadBookings,
-    loadPaymentLogs,
-    loadUnits,
-    loadServiceRequests,
-    loadMenuChart,
-    loadInternalMessages,
-    loadStaffInventoryAndLogs,
-    loadPurchaseData,
-    loadLedgerSummary,
+    isPagePermitted,
+    units.length,
+    currency,
+    ledgerSummary,
+    auditLogs.length,
+    inventoryItems.length,
+    bookings.length,
+    paymentLogs.length,
+    serviceRequests.length,
+    menuChartItems.length,
+    purchaseOrders.length,
+    staffUsers.length,
+    internalMessages.length,
   ]);
+
+  const effectivePage: AdminPageId = useMemo(
+    () => (isPagePermitted(activePage) ? activePage : sidebarPages[0]?.id ?? 'rooms'),
+    [activePage, isPagePermitted, sidebarPages]
+  );
+
+  const loadTabData = useCallback(
+    (tab: AdminPageId, force = false) => {
+      if (!force && loadedTabsRef.current.has(tab)) return;
+      loadedTabsRef.current.add(tab);
+      switch (tab) {
+        case 'staff':
+          void loadStaffUsers();
+          break;
+        case 'bookings':
+          void loadBookings();
+          break;
+        case 'payment-log':
+          void loadPaymentLogs();
+          break;
+        case 'rooms':
+        case 'housekeeping':
+          void loadUnits();
+          break;
+        case 'service':
+          void loadServiceRequests();
+          break;
+        case 'menu-chart':
+          void loadMenuChart();
+          break;
+        case 'inventory':
+          void loadInventory();
+          break;
+        case 'purchase':
+          void loadPurchaseData();
+          break;
+        case 'audit':
+        case 'outbox':
+          void loadAuditLogs();
+          break;
+        case 'finance':
+          void loadLedgerSummary();
+          break;
+        case 'messages':
+          void loadInternalMessages();
+          break;
+        default:
+          break;
+      }
+    },
+    [
+      loadStaffUsers,
+      loadBookings,
+      loadPaymentLogs,
+      loadUnits,
+      loadServiceRequests,
+      loadMenuChart,
+      loadInventory,
+      loadPurchaseData,
+      loadAuditLogs,
+      loadLedgerSummary,
+      loadInternalMessages,
+    ]
+  );
+
+  const refreshActiveTabData = useCallback(() => {
+    void loadUnits();
+    void loadStaffUsers();
+    loadTabData(effectivePage, true);
+  }, [loadUnits, loadStaffUsers, loadTabData, effectivePage]);
+
+  // Fast initial core load (3 calls instead of 9)
+  useEffect(() => {
+    if (!activeStaff) return;
+    loadedTabsRef.current.clear();
+    void Promise.allSettled([loadUnits(), loadStaffUsers(), loadBookings()]);
+    loadTabData(effectivePage, true);
+  }, [activeStaff, loadUnits, loadStaffUsers, loadBookings, loadTabData, effectivePage]);
 
   useEffect(() => {
     if (!activeStaff) return;
-    const timer = window.setTimeout(refreshAllAdminData, 0);
-    return () => window.clearTimeout(timer);
-  }, [activeStaff, refreshAllAdminData]);
+    loadTabData(effectivePage, false);
+  }, [activeStaff, effectivePage, loadTabData]);
 
   useEffect(() => {
     if (!isFolioDragging) return;
@@ -917,7 +1073,7 @@ export default function AdminBookingsPage() {
     setLoginMessage(null);
     setLoginSubmitting(true);
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetchWithTimeout('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: loginEmail, password: loginPassword }),
@@ -941,15 +1097,232 @@ export default function AdminBookingsPage() {
     }
   };
 
+  const handlePasswordResetSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetNotice(null);
+    setResetBusy(true);
+    try {
+      if (resetStep === 'REQUEST') {
+        const res = await fetchWithTimeout('/api/auth/password-reset/request', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: resetEmail.trim().toLowerCase() }),
+        });
+        const data = await res.json();
+        setResetNotice(data.message || 'If the account exists, a reset code has been sent.');
+        setResetStep('VERIFY');
+      } else {
+        const res = await fetchWithTimeout('/api/auth/password-reset/confirm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: resetEmail.trim().toLowerCase(),
+            token: resetToken.trim(),
+            newPassword: resetNewPassword,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setResetNotice(data.error || 'Could not reset password.');
+          return;
+        }
+        setLoginEmail(resetEmail.trim().toLowerCase());
+        setResetToken('');
+        setResetNewPassword('');
+        setAuthMode('LOGIN');
+        setLoginMessage('Password updated. Sign in with your new password.');
+      }
+    } catch {
+      setResetNotice('Network error while processing password reset.');
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
   const handleStaffLogout = async () => {
     try {
-      await fetch('/api/auth/session', { method: 'DELETE' });
+      await fetchWithTimeout('/api/auth/session', { method: 'DELETE' });
     } catch {
       // Ignore
     }
     setActiveStaff(null);
     setSelectedBooking(null);
     clearStaffSession();
+  };
+
+  const handleCreateStaffUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !activeStaff) return;
+    setStaffError(null);
+    setStaffNotice(null);
+    setCreatingStaff(true);
+    try {
+      const res = await fetchWithTimeout('/api/staff', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: newStaffName.trim(),
+          email: newStaffEmail.trim().toLowerCase(),
+          password: newStaffPassword,
+          role: newStaffRole,
+          location: newStaffLocation,
+          isActive: true,
+          actorEmail: activeStaff.email,
+          actorRole: activeStaff.role,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStaffError(data.error || `Failed to create staff account (${res.status}).`);
+        return;
+      }
+      if (data.user) {
+        setStaffUsers((prev) => [data.user as StaffUser, ...prev.filter((u) => u.id !== data.user.id)]);
+      }
+      setNewStaffName('');
+      setNewStaffEmail('');
+      setNewStaffPassword('');
+      setStaffNotice(`Created account for ${data.user?.email ?? 'staff user'}.`);
+      void loadStaffUsers();
+    } catch {
+      setStaffError('Timed out or network error while creating staff account.');
+    } finally {
+      setCreatingStaff(false);
+    }
+  };
+
+  const openEditStaff = (user: StaffUser) => {
+    setEditingStaff(user);
+    setEditStaffName(user.fullName);
+    setEditStaffEmail(user.email);
+    setEditStaffRole(user.role);
+    setEditStaffLocation((user.location as LocationName | 'ALL') || 'Abuja');
+    setEditStaffActive(user.isActive !== false);
+    setStaffError(null);
+    setStaffNotice(null);
+  };
+
+  const handleUpdateStaffProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !activeStaff || !editingStaff) return;
+    setStaffError(null);
+    setStaffNotice(null);
+    setUpdatingStaff(true);
+    const targetId = editingStaff.id;
+    const nextEmail = editStaffEmail.trim().toLowerCase();
+    try {
+      const res = await fetchWithTimeout('/api/staff', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: targetId,
+          userId: targetId,
+          targetEmail: editingStaff.email,
+          action: 'UPDATE_PROFILE',
+          fullName: editStaffName.trim(),
+          email: nextEmail,
+          role: editStaffRole,
+          location: editStaffLocation,
+          isActive: editStaffActive,
+          actorEmail: activeStaff.email,
+          actorRole: activeStaff.role,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStaffError(data.error || `Failed to update profile (${res.status}).`);
+        return;
+      }
+      setStaffUsers((prev) =>
+        prev.map((u) =>
+          u.id === targetId
+            ? {
+                ...u,
+                ...(data.user ?? {}),
+                fullName: editStaffName.trim(),
+                email: nextEmail,
+                role: editStaffRole,
+                location: editStaffLocation,
+                isActive: editStaffActive,
+              }
+            : u
+        )
+      );
+      setEditingStaff(null);
+      setStaffNotice(`Updated profile for ${nextEmail}.`);
+      void loadStaffUsers();
+    } catch {
+      setStaffError('Timed out or network error while updating profile.');
+    } finally {
+      setUpdatingStaff(false);
+    }
+  };
+
+  const handleAdminChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || !activeStaff || !passwordTargetUser) return;
+    setStaffError(null);
+    setStaffNotice(null);
+    setPasswordBusy(true);
+    try {
+      const res = await fetchWithTimeout('/api/staff', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: passwordTargetUser.id,
+          userId: passwordTargetUser.id,
+          targetEmail: passwordTargetUser.email,
+          action: 'CHANGE_PASSWORD',
+          password: nextStaffPassword,
+          actorEmail: activeStaff.email,
+          actorRole: activeStaff.role,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStaffError(data.error || `Failed to change password (${res.status}).`);
+        return;
+      }
+      setPasswordTargetUser(null);
+      setNextStaffPassword('');
+      setStaffNotice(`Password updated for ${passwordTargetUser.email}.`);
+    } catch {
+      setStaffError('Timed out or network error while updating password.');
+    } finally {
+      setPasswordBusy(false);
+    }
+  };
+
+  const handleDeleteStaffUser = async (user: StaffUser) => {
+    if (!isSuperAdmin || !activeStaff) return;
+    if (user.email.toLowerCase() === activeStaff.email.toLowerCase()) {
+      setStaffError('You cannot delete the currently signed-in Super Admin account.');
+      return;
+    }
+    if (!window.confirm(`Delete staff account ${user.email}? This cannot be undone.`)) return;
+    setStaffError(null);
+    setStaffNotice(null);
+    setDeletingStaffId(user.id);
+    try {
+      const params = new URLSearchParams({
+        id: user.id,
+        actorEmail: activeStaff.email,
+        actorRole: activeStaff.role,
+      });
+      const res = await fetchWithTimeout(`/api/staff?${params.toString()}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStaffError(data.error || `Failed to delete user (${res.status}).`);
+        return;
+      }
+      setStaffUsers((prev) => prev.filter((u) => u.id !== user.id));
+      setStaffNotice(`Deleted ${user.email}.`);
+      void loadStaffUsers();
+    } catch {
+      setStaffError('Timed out or network error while deleting user.');
+    } finally {
+      setDeletingStaffId(null);
+    }
   };
 
   const handleEvaluateRestrictions = async (e: React.FormEvent) => {
@@ -965,14 +1338,14 @@ export default function AdminBookingsPage() {
       cta: String(restrictionCta),
       ctd: String(restrictionCtd),
     });
-    const res = await fetch(`/api/pms/restrictions?${params.toString()}`, { cache: 'no-store' });
+    const res = await fetchWithTimeout(`/api/pms/restrictions?${params.toString()}`, { cache: 'no-store' });
     setRestrictionResult(JSON.stringify(await res.json(), null, 2));
   };
 
   const handleRunChannelSync = async () => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (workerSecretInput.trim()) headers['x-worker-secret'] = workerSecretInput.trim();
-    const res = await fetch('/api/pms/channels/sync', {
+    const res = await fetchWithTimeout('/api/pms/channels/sync', {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -987,7 +1360,7 @@ export default function AdminBookingsPage() {
   const handleRunWorkerEndpoint = async (endpoint: '/api/pms/reconcile' | '/api/pms/outbox/dispatch') => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (workerSecretInput.trim()) headers['x-worker-secret'] = workerSecretInput.trim();
-    const res = await fetch(endpoint, {
+    const res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify(
@@ -995,14 +1368,14 @@ export default function AdminBookingsPage() {
       ),
     });
     setWorkerNotice(JSON.stringify(await res.json(), null, 2));
-    await loadLedgerSummary();
+    void loadLedgerSummary();
   };
 
   const handleIssueRefund = async (e: React.FormEvent) => {
     e.preventDefault();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (workerSecretInput.trim()) headers['x-worker-secret'] = workerSecretInput.trim();
-    const res = await fetch('/api/pms/folios/refund', {
+    const res = await fetchWithTimeout('/api/pms/folios/refund', {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -1012,14 +1385,14 @@ export default function AdminBookingsPage() {
       }),
     });
     setWorkerNotice(JSON.stringify(await res.json(), null, 2));
-    await loadLedgerSummary();
+    void loadLedgerSummary();
   };
 
   const handleSaveMenuItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canManageMenuChart) return;
     const method = editingMenuId ? 'PATCH' : 'POST';
-    const res = await fetch('/api/menu-chart', {
+    const res = await fetchWithTimeout('/api/menu-chart', {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1038,7 +1411,7 @@ export default function AdminBookingsPage() {
       setMenuName('');
       setMenuDescription('');
       setMenuNotice('Saved menu item.');
-      await loadMenuChart();
+      void loadMenuChart();
     }
   };
 
@@ -1050,7 +1423,7 @@ export default function AdminBookingsPage() {
       setServiceStatusMsg('Dispatch paused (HOLD).');
       return;
     }
-    const res = await fetch('/api/service-requests', {
+    const res = await fetchWithTimeout('/api/service-requests', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1077,7 +1450,7 @@ export default function AdminBookingsPage() {
     const effectiveRateNGN = Math.max(1, Math.round(rawRate * (1 - discountPct / 100)));
     const targetRoomLoc: LocationName = hasAllLocationAccess ? newLocation : assignedBranch ?? 'Abuja';
 
-    const res = await fetch('/api/properties', {
+    const res = await fetchWithTimeout('/api/properties', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1092,7 +1465,7 @@ export default function AdminBookingsPage() {
       }),
     });
     if (res.ok) {
-      await loadUnits();
+      void loadUnits();
       setNewRoomName('');
       setNewUnitCode('');
       setUnitStatusMsg(`Saved at NGN ${effectiveRateNGN.toLocaleString()}/night.`);
@@ -1101,7 +1474,7 @@ export default function AdminBookingsPage() {
 
   const handleSaveFxRates = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/currencies', {
+    const res = await fetchWithTimeout('/api/currencies', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1128,7 +1501,7 @@ export default function AdminBookingsPage() {
         ? 'CONFIRM'
         : undefined;
     try {
-      await fetch(`/api/bookings/${encodeURIComponent(bookingReference)}`, {
+      await fetchWithTimeout(`/api/bookings/${encodeURIComponent(bookingReference)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(apiAction ? { action: apiAction } : { status: nextStatus }),
@@ -1175,7 +1548,7 @@ export default function AdminBookingsPage() {
     };
     setRoleMatrix(updated);
     writeStoredRoleMatrix(updated);
-    await fetch('/api/permissions', {
+    await fetchWithTimeout('/api/permissions', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1369,51 +1742,6 @@ export default function AdminBookingsPage() {
     }
   };
 
-  const sidebarPages = useMemo(() => {
-    const badgeMap: Partial<Record<AdminPageId, string>> = {
-      rooms: `${filteredUnits.length}`,
-      restrictions: 'Rules',
-      channels: 'OTA',
-      housekeeping: `${filteredUnits.length}`,
-      fx: currency,
-      finance: ledgerSummary ? `${ledgerSummary.totals.driftedCount} Drift` : 'Ledger',
-      outbox: ledgerSummary ? `${ledgerSummary.outbox.pending} Q` : 'Workers',
-      audit: `${filteredAuditLogs.length}`,
-      inventory: `${filteredInventory.length}`,
-      bookings: `${filteredBookings.length}`,
-      'payment-log': `${filteredPaymentLogs.length}`,
-      service: `${filteredServiceRequests.length}`,
-      'menu-chart': `${menuChartItems.length}`,
-      purchase: `${purchaseOrders.length}`,
-      staff: `${staffUsers.length}`,
-      messages: `${filteredInternalMessages.length}`,
-      permissions: 'RBAC',
-    };
-    return ADMIN_PAGE_DEFINITIONS.filter((p) => isPagePermitted(p.id)).map((p) => ({
-      ...p,
-      badge: badgeMap[p.id],
-    }));
-  }, [
-    isPagePermitted,
-    filteredUnits.length,
-    currency,
-    ledgerSummary,
-    filteredAuditLogs.length,
-    filteredInventory.length,
-    filteredBookings.length,
-    filteredPaymentLogs.length,
-    filteredServiceRequests.length,
-    menuChartItems.length,
-    purchaseOrders.length,
-    staffUsers.length,
-    filteredInternalMessages.length,
-  ]);
-
-  const effectivePage: AdminPageId = useMemo(
-    () => (isPagePermitted(activePage) ? activePage : sidebarPages[0]?.id ?? 'rooms'),
-    [activePage, isPagePermitted, sidebarPages]
-  );
-
   const currentPageMeta = useMemo(
     () => ADMIN_PAGE_DEFINITIONS.find((p) => p.id === effectivePage) ?? ADMIN_PAGE_DEFINITIONS[0],
     [effectivePage]
@@ -1435,15 +1763,77 @@ export default function AdminBookingsPage() {
       <div className="min-h-screen bg-[#f9f8f6] text-stone-900 flex flex-col">
         <Navbar currency={currency} onCurrencyChange={setCurrency} bookingCount={0} onOpenBookingsModal={() => {}} />
         <main className="flex-1 flex items-center justify-center px-4 py-12">
-          <form onSubmit={handleStaffLogin} className="bg-white border rounded-xl max-w-md w-full p-7 shadow-lg space-y-4">
-            <h1 className="font-serif text-2xl font-bold">Staff Sign-In Required</h1>
-            <input type="email" value={loginEmail} onChange={(e) => setLoginEmail(e.target.value)} placeholder="Staff Email" required className="w-full border rounded px-3 py-2 text-sm" />
-            <input type="password" value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} placeholder="Password" required className="w-full border rounded px-3 py-2 text-sm" />
-            {loginMessage ? <p className="text-xs text-red-700">{loginMessage}</p> : null}
-            <button type="submit" disabled={loginSubmitting} className="w-full bg-[#19191a] text-white text-xs font-semibold uppercase py-3 rounded cursor-pointer">
-              {loginSubmitting ? 'Signing In...' : 'Sign In to Admin Portal'}
-            </button>
-          </form>
+          {authMode === 'LOGIN' ? (
+            <form onSubmit={handleStaffLogin} className="bg-white border rounded-xl max-w-md w-full p-7 shadow-lg space-y-4">
+              <h1 className="font-serif text-2xl font-bold">Staff Sign-In Required</h1>
+              <input type="email" value={loginEmail} onChange={(e) => setLoginEmail(e.target.value)} placeholder="Staff Email" required className="w-full border rounded px-3 py-2 text-sm" />
+              <input type="password" value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} placeholder="Password" required className="w-full border rounded px-3 py-2 text-sm" />
+              {loginMessage ? <p className="text-xs text-red-700">{loginMessage}</p> : null}
+              <button type="submit" disabled={loginSubmitting} className="w-full bg-[#19191a] text-white text-xs font-semibold uppercase py-3 rounded cursor-pointer">
+                {loginSubmitting ? 'Signing In...' : 'Sign In to Admin Portal'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('FORGOT');
+                  setResetStep('REQUEST');
+                  setResetNotice(null);
+                  setResetEmail(loginEmail);
+                }}
+                className="w-full text-xs text-stone-600 underline cursor-pointer"
+              >
+                Forgot password?
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handlePasswordResetSubmit} className="bg-white border rounded-xl max-w-md w-full p-7 shadow-lg space-y-4">
+              <h1 className="font-serif text-2xl font-bold">Reset Staff Password</h1>
+              <input
+                type="email"
+                value={resetEmail}
+                onChange={(e) => setResetEmail(e.target.value)}
+                placeholder="Staff Email"
+                required
+                className="w-full border rounded px-3 py-2 text-sm"
+              />
+              {resetStep === 'VERIFY' && (
+                <>
+                  <input
+                    type="text"
+                    value={resetToken}
+                    onChange={(e) => setResetToken(e.target.value)}
+                    placeholder="Reset token / OTP"
+                    required
+                    className="w-full border rounded px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="password"
+                    value={resetNewPassword}
+                    onChange={(e) => setResetNewPassword(e.target.value)}
+                    placeholder="New password (8+ chars)"
+                    minLength={8}
+                    required
+                    className="w-full border rounded px-3 py-2 text-sm"
+                  />
+                </>
+              )}
+              {resetNotice ? <p className="text-xs text-stone-700">{resetNotice}</p> : null}
+              <button type="submit" disabled={resetBusy} className="w-full bg-[#19191a] text-white text-xs font-semibold uppercase py-3 rounded cursor-pointer disabled:opacity-50">
+                {resetBusy
+                  ? 'Please wait...'
+                  : resetStep === 'REQUEST'
+                  ? 'Send Reset Code'
+                  : 'Save New Password'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setAuthMode('LOGIN')}
+                className="w-full text-xs text-stone-600 underline cursor-pointer"
+              >
+                Back to Sign In
+              </button>
+            </form>
+          )}
         </main>
       </div>
     );
@@ -1508,7 +1898,7 @@ export default function AdminBookingsPage() {
               <button type="button" onClick={() => void handleStaffLogout()} className="border border-rose-300 bg-rose-50 text-rose-700 px-3.5 py-2 rounded text-xs font-semibold cursor-pointer">
                 Sign Out
               </button>
-              <button type="button" onClick={refreshAllAdminData} className="bg-[#dfa974] text-white px-4 py-2 rounded text-xs font-semibold uppercase cursor-pointer">
+              <button type="button" onClick={refreshActiveTabData} className="bg-[#dfa974] text-white px-4 py-2 rounded text-xs font-semibold uppercase cursor-pointer">
                 Refresh
               </button>
             </div>
@@ -1932,10 +2322,220 @@ export default function AdminBookingsPage() {
           )}
 
           {effectivePage === 'staff' && (
-            <div className="bg-white border rounded-xl divide-y">
-              {staffUsers.map((u) => (
-                <div key={u.id} className="p-4 flex justify-between text-sm"><span>{u.fullName} ({u.email})</span><span className="text-xs font-bold">{u.role} · {u.location}</span></div>
-              ))}
+            <div className="space-y-5">
+              {staffNotice ? (
+                <p className="text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-2.5">
+                  {staffNotice}
+                </p>
+              ) : null}
+              {staffError ? (
+                <p className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-4 py-2.5">
+                  {staffError}
+                </p>
+              ) : null}
+
+              {isSuperAdmin ? (
+                <form
+                  onSubmit={handleCreateStaffUser}
+                  autoComplete="off"
+                  className="bg-white border rounded-xl p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end"
+                >
+                  <input
+                    type="text"
+                    name="new_staff_name"
+                    autoComplete="off"
+                    value={newStaffName}
+                    onChange={(e) => setNewStaffName(e.target.value)}
+                    placeholder="Full name"
+                    required
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="email"
+                    name="new_staff_email"
+                    autoComplete="off"
+                    value={newStaffEmail}
+                    onChange={(e) => setNewStaffEmail(e.target.value)}
+                    placeholder="Staff email"
+                    required
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="password"
+                    name="new_staff_password"
+                    autoComplete="new-password"
+                    value={newStaffPassword}
+                    onChange={(e) => setNewStaffPassword(e.target.value)}
+                    placeholder="Password (8+ chars)"
+                    minLength={8}
+                    required
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                  <select
+                    value={newStaffRole}
+                    onChange={(e) => setNewStaffRole(e.target.value as StaffRole)}
+                    className="border rounded px-3 py-2 text-sm"
+                  >
+                    {STAFF_ROLES.map((r) => (
+                      <option key={r} value={r}>{r}</option>
+                    ))}
+                  </select>
+                  <select
+                    value={newStaffLocation}
+                    onChange={(e) => setNewStaffLocation(e.target.value as LocationName | 'ALL')}
+                    className="border rounded px-3 py-2 text-sm"
+                  >
+                    <option value="ALL">ALL</option>
+                    {BRANCH_LOCATIONS.map((loc) => (
+                      <option key={loc} value={loc}>{loc}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={creatingStaff}
+                    className="bg-[#19191a] text-white text-xs font-semibold uppercase px-4 py-2.5 rounded cursor-pointer disabled:opacity-50"
+                  >
+                    {creatingStaff ? 'Saving...' : 'Create User'}
+                  </button>
+                </form>
+              ) : (
+                <p className="text-xs text-stone-600 bg-amber-50 border border-amber-200 rounded-lg px-4 py-2.5">
+                  Only a <strong>SUPER_ADMIN</strong> can create, edit, reset passwords, or delete staff accounts.
+                </p>
+              )}
+
+              <div className="bg-white border rounded-xl divide-y">
+                {staffUsers.map((u) => (
+                  <div key={u.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm">
+                    <div>
+                      <p className="font-semibold">
+                        {u.fullName}{' '}
+                        <span className="font-normal text-stone-500">({u.email})</span>
+                      </p>
+                      <p className="text-xs text-stone-500">
+                        {u.role} · {u.location} · {u.isActive === false ? 'Inactive' : 'Active'}
+                      </p>
+                    </div>
+                    {isSuperAdmin && (
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditStaff(u)}
+                          className="border rounded px-3 py-1.5 text-xs font-semibold hover:bg-stone-50 cursor-pointer"
+                        >
+                          Edit Profile
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPasswordTargetUser(u);
+                            setNextStaffPassword('');
+                          }}
+                          className="border rounded px-3 py-1.5 text-xs font-semibold hover:bg-stone-50 cursor-pointer"
+                        >
+                          Change Password
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingStaffId === u.id}
+                          onClick={() => void handleDeleteStaffUser(u)}
+                          className="border border-rose-300 bg-rose-50 text-rose-700 rounded px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {deletingStaffId === u.id ? 'Deleting...' : 'Delete'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {editingStaff && (
+                <form
+                  onSubmit={handleUpdateStaffProfile}
+                  className="bg-white border-2 border-[#dfa974] rounded-xl p-5 space-y-3 max-w-2xl"
+                >
+                  <h3 className="font-serif text-lg font-bold">Edit Profile — {editingStaff.email}</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <input
+                      type="text"
+                      value={editStaffName}
+                      onChange={(e) => setEditStaffName(e.target.value)}
+                      placeholder="Full name"
+                      required
+                      className="border rounded px-3 py-2 text-sm"
+                    />
+                    <input
+                      type="email"
+                      value={editStaffEmail}
+                      onChange={(e) => setEditStaffEmail(e.target.value)}
+                      placeholder="Email"
+                      required
+                      className="border rounded px-3 py-2 text-sm"
+                    />
+                    <select
+                      value={editStaffRole}
+                      onChange={(e) => setEditStaffRole(e.target.value as StaffRole)}
+                      className="border rounded px-3 py-2 text-sm"
+                    >
+                      {STAFF_ROLES.map((r) => (
+                        <option key={r} value={r}>{r}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={editStaffLocation}
+                      onChange={(e) => setEditStaffLocation(e.target.value as LocationName | 'ALL')}
+                      className="border rounded px-3 py-2 text-sm"
+                    >
+                      <option value="ALL">ALL</option>
+                      {BRANCH_LOCATIONS.map((loc) => (
+                        <option key={loc} value={loc}>{loc}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs font-semibold">
+                    <input
+                      type="checkbox"
+                      checked={editStaffActive}
+                      onChange={(e) => setEditStaffActive(e.target.checked)}
+                    />
+                    Account Active
+                  </label>
+                  <div className="flex gap-2">
+                    <button type="submit" disabled={updatingStaff} className="bg-[#19191a] text-white text-xs font-semibold uppercase px-4 py-2 rounded cursor-pointer disabled:opacity-50">
+                      {updatingStaff ? 'Saving...' : 'Save Changes'}
+                    </button>
+                    <button type="button" onClick={() => setEditingStaff(null)} className="border text-xs px-4 py-2 rounded cursor-pointer">
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {passwordTargetUser && (
+                <form
+                  onSubmit={handleAdminChangePassword}
+                  className="bg-white border-2 border-[#19191a] rounded-xl p-5 space-y-3 max-w-md"
+                >
+                  <h3 className="font-serif text-lg font-bold">Change Password — {passwordTargetUser.email}</h3>
+                  <input
+                    type="password"
+                    value={nextStaffPassword}
+                    onChange={(e) => setNextStaffPassword(e.target.value)}
+                    placeholder="New password (8+ chars)"
+                    minLength={8}
+                    required
+                    className="w-full border rounded px-3 py-2 text-sm"
+                  />
+                  <div className="flex gap-2">
+                    <button type="submit" disabled={passwordBusy} className="bg-[#19191a] text-white text-xs font-semibold uppercase px-4 py-2 rounded cursor-pointer disabled:opacity-50">
+                      {passwordBusy ? 'Updating...' : 'Update Password'}
+                    </button>
+                    <button type="button" onClick={() => setPasswordTargetUser(null)} className="border text-xs px-4 py-2 rounded cursor-pointer">
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           )}
 
@@ -1947,7 +2547,7 @@ export default function AdminBookingsPage() {
                   await sendInternalMessage({ recipientEmail: msgRecipient, location: msgLocation, subject: msgSubject, body: msgBody });
                   setMsgBody('');
                   setMsgStatus('Sent.');
-                  await loadInternalMessages();
+                  void loadInternalMessages();
                 }}
                 className="flex flex-wrap gap-2"
               >

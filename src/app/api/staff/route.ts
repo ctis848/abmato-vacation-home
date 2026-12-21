@@ -28,6 +28,12 @@ interface StaffUserRow extends RowDataPacket {
   created_at: Date | string;
 }
 
+interface SessionPayload {
+  email: string;
+  role: StaffRole;
+  exp: number;
+}
+
 const VALID_ROLES: StaffRole[] = [
   'SUPER_ADMIN',
   'ADMIN',
@@ -43,8 +49,49 @@ const VALID_LOCATIONS: Array<LocationName | 'ALL'> = [
   'Ogbomoso',
 ];
 
-function hashPassword(password: string): string {
+const STAFF_CACHE_TTL_MS = 10_000;
+const MYSQL_READ_BUDGET_MS = 6_000;
+const SESSION_COOKIE_NAMES = ['abmato_staff_session', 'staff_session'];
+const AUTH_SECRET =
+  process.env.STAFF_SESSION_SECRET ||
+  process.env.NEXTAUTH_SECRET ||
+  crypto.createHash('sha256').update('abmato-pms-local-dev-secret').digest('hex');
+
+let cachedStaffUsers: StoredStaffUser[] | null = null;
+let cachedStaffExpiresAt = 0;
+let inFlightStaffLoad: Promise<StoredStaffUser[] | null> | null = null;
+
+function legacySha256(password: string): string {
   return crypto.createHash('sha256').update(password.trim()).digest('hex');
+}
+
+function hashPassword(password: string): string {
+  const clean = password.trim();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(clean, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const clean = password.trim();
+  if (!storedHash) return false;
+
+  if (storedHash.startsWith('scrypt:')) {
+    const parts = storedHash.split(':');
+    if (parts.length !== 3) return false;
+    const [, salt, expectedHex] = parts;
+    const derived = crypto.scryptSync(clean, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+
+  // Legacy SHA-256 compatibility for pre-existing rows
+  const candidateHex = legacySha256(clean);
+  const candidate = Buffer.from(candidateHex, 'hex');
+  const expected = Buffer.from(storedHash, 'hex');
+  if (candidate.length !== expected.length) return false;
+  return crypto.timingSafeEqual(candidate, expected);
 }
 
 function toPublicStaffUser(user: StoredStaffUser): StaffUser {
@@ -57,17 +104,6 @@ function toPublicStaffUser(user: StoredStaffUser): StaffUser {
     isActive: user.isActive,
     createdAt: user.createdAt,
   };
-}
-
-function upsertInMemoryStaffUser(user: StoredStaffUser): void {
-  const idx = staffStore.findIndex(
-    (u) => u.id === user.id || u.email.toLowerCase() === user.email.toLowerCase()
-  );
-  if (idx >= 0) {
-    staffStore[idx] = user;
-  } else {
-    staffStore.unshift(user);
-  }
 }
 
 const staffStore: StoredStaffUser[] = [
@@ -93,9 +129,78 @@ const staffStore: StoredStaffUser[] = [
   },
 ];
 
-async function tryPersistStaffUserToMySql(
-  user: StoredStaffUser
-): Promise<boolean> {
+function invalidateStaffCache(): void {
+  cachedStaffExpiresAt = 0;
+}
+
+function upsertInMemoryStaffUser(user: StoredStaffUser): void {
+  const idx = staffStore.findIndex(
+    (u) => u.id === user.id || u.email.toLowerCase() === user.email.toLowerCase()
+  );
+  if (idx >= 0) {
+    staffStore[idx] = user;
+  } else {
+    staffStore.unshift(user);
+  }
+}
+
+function verifySignedSessionToken(token: string): SessionPayload | null {
+  const dotIdx = token.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+
+  const expectedSig = crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(encoded)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf8')
+    ) as SessionPayload;
+    if (!parsed?.email || !parsed?.role || typeof parsed.exp !== 'number') {
+      return null;
+    }
+    if (Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function resolveActor(
+  request: NextRequest,
+  body?: { actorEmail?: string; actorRole?: StaffRole }
+): { actorEmail: string; actorRole?: StaffRole; authenticated: boolean } {
+  for (const cookieName of SESSION_COOKIE_NAMES) {
+    const rawCookie = request.cookies.get(cookieName)?.value;
+    if (!rawCookie) continue;
+    const verified = verifySignedSessionToken(rawCookie);
+    if (verified) {
+      return {
+        actorEmail: verified.email.trim().toLowerCase(),
+        actorRole: verified.role,
+        authenticated: true,
+      };
+    }
+  }
+
+  const fallbackEmail = body?.actorEmail?.trim().toLowerCase() || 'anonymous@abmatos.com';
+  return {
+    actorEmail: fallbackEmail,
+    actorRole: body?.actorRole,
+    authenticated: false,
+  };
+}
+
+async function tryPersistStaffUserToMySql(user: StoredStaffUser): Promise<boolean> {
   try {
     const conn = await createMySqlConnection();
     if (!conn) return false;
@@ -122,6 +227,7 @@ async function tryPersistStaffUserToMySql(
           user.isActive ? 1 : 0,
         ]
       );
+      invalidateStaffCache();
       return true;
     } finally {
       await conn.end();
@@ -138,8 +244,10 @@ async function tryDeleteStaffUserFromMySql(id: string): Promise<boolean> {
     if (!conn) return false;
 
     try {
-      await conn.execute(`DELETE FROM staff_users WHERE id = ?`, [id]);
-      return true;
+      const [result] = await conn.execute(`DELETE FROM staff_users WHERE id = ?`, [id]);
+      invalidateStaffCache();
+      const affected = (result as { affectedRows?: number })?.affectedRows ?? 0;
+      return affected > 0;
     } finally {
       await conn.end();
     }
@@ -149,38 +257,82 @@ async function tryDeleteStaffUserFromMySql(id: string): Promise<boolean> {
   }
 }
 
-async function tryLoadStaffUsersFromMySql(): Promise<StoredStaffUser[] | null> {
+async function queryStaffUsersFromMySql(): Promise<StoredStaffUser[] | null> {
+  const conn = await createMySqlConnection();
+  if (!conn) return null;
+
   try {
-    const conn = await createMySqlConnection();
-    if (!conn) return null;
-
-    try {
-      const [rows] = await conn.execute<StaffUserRow[]>(
-        `SELECT id, full_name, email, password_hash, role, location, is_active, created_at
-         FROM staff_users
-         ORDER BY created_at DESC`
-      );
-      if (!Array.isArray(rows) || rows.length === 0) return null;
-
-      return rows.map((row) => ({
-        id: String(row.id),
-        fullName: String(row.full_name),
-        email: String(row.email).trim().toLowerCase(),
-        passwordHash: String(row.password_hash ?? ''),
-        role: String(row.role) as StaffRole,
-        location: String(row.location) as LocationName | 'ALL',
-        isActive: Boolean(row.is_active),
-        createdAt:
-          row.created_at instanceof Date
-            ? row.created_at.toISOString()
-            : String(row.created_at),
-      }));
-    } finally {
-      await conn.end();
+    const [rows] = await conn.execute<StaffUserRow[]>(
+      `SELECT id, full_name, email, password_hash, role, location, is_active, created_at
+       FROM staff_users
+       ORDER BY created_at DESC`
+    );
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return null;
     }
-  } catch (err) {
-    console.error('[staff] tryLoadStaffUsersFromMySql failed:', err);
-    return null;
+
+    return rows.map((row) => ({
+      id: String(row.id),
+      fullName: String(row.full_name),
+      email: String(row.email).trim().toLowerCase(),
+      passwordHash: String(row.password_hash ?? ''),
+      role: String(row.role) as StaffRole,
+      location: String(row.location) as LocationName | 'ALL',
+      isActive: Boolean(row.is_active),
+      createdAt:
+        row.created_at instanceof Date
+          ? row.created_at.toISOString()
+          : String(row.created_at),
+    }));
+  } finally {
+    await conn.end();
+  }
+}
+
+async function tryLoadStaffUsersFromMySql(
+  forceRefresh = false,
+  budgetMs = MYSQL_READ_BUDGET_MS
+): Promise<StoredStaffUser[] | null> {
+  const now = Date.now();
+  if (!forceRefresh && cachedStaffUsers && now < cachedStaffExpiresAt) {
+    return cachedStaffUsers;
+  }
+
+  if (!inFlightStaffLoad) {
+    inFlightStaffLoad = queryStaffUsersFromMySql()
+      .then((mapped) => {
+        const expiresAt = Date.now() + STAFF_CACHE_TTL_MS;
+        if (mapped && mapped.length > 0) {
+          cachedStaffUsers = mapped;
+          cachedStaffExpiresAt = expiresAt;
+          for (const user of mapped) {
+            upsertInMemoryStaffUser(user);
+          }
+          return mapped;
+        }
+        cachedStaffUsers = null;
+        cachedStaffExpiresAt = expiresAt;
+        return null;
+      })
+      .catch((err) => {
+        console.error('[staff] tryLoadStaffUsersFromMySql failed:', err);
+        return cachedStaffUsers;
+      })
+      .finally(() => {
+        inFlightStaffLoad = null;
+      });
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      inFlightStaffLoad,
+      new Promise<StoredStaffUser[] | null>((resolve) => {
+        timer = setTimeout(() => resolve(cachedStaffUsers), budgetMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -189,51 +341,46 @@ export async function authenticateStaffCredentials(
   password: string
 ): Promise<StaffUser | null> {
   const cleanEmail = email.trim().toLowerCase();
-  const targetHash = hashPassword(password);
 
   const dbUsers = await tryLoadStaffUsersFromMySql();
   if (dbUsers && dbUsers.length > 0) {
-    for (const dbUser of dbUsers) {
-      upsertInMemoryStaffUser(dbUser);
-    }
     const dbMatch = dbUsers.find(
-      (u) =>
-        u.email.toLowerCase() === cleanEmail &&
-        u.passwordHash === targetHash &&
-        u.isActive
+      (u) => u.email.toLowerCase() === cleanEmail && u.isActive
     );
-    if (dbMatch) {
+    if (dbMatch && verifyPassword(password, dbMatch.passwordHash)) {
       return toPublicStaffUser(dbMatch);
     }
   }
 
   const memMatch = staffStore.find(
-    (u) =>
-      u.email.toLowerCase() === cleanEmail &&
-      u.passwordHash === targetHash &&
-      u.isActive
+    (u) => u.email.toLowerCase() === cleanEmail && u.isActive
   );
-  if (!memMatch) return null;
+  if (!memMatch || !verifyPassword(password, memMatch.passwordHash)) {
+    return null;
+  }
   return toPublicStaffUser(memMatch);
 }
 
 export async function GET() {
   const dbUsers = await tryLoadStaffUsersFromMySql();
+
+  const usersByKey = new Map<string, StoredStaffUser>();
+  for (const memUser of staffStore) {
+    usersByKey.set(memUser.email.toLowerCase(), memUser);
+  }
   if (dbUsers && dbUsers.length > 0) {
     for (const dbUser of dbUsers) {
-      upsertInMemoryStaffUser(dbUser);
+      usersByKey.set(dbUser.email.toLowerCase(), dbUser);
     }
   }
 
-  const safeUsers: StaffUser[] =
-    dbUsers && dbUsers.length > 0
-      ? dbUsers.map(toPublicStaffUser)
-      : staffStore.map(toPublicStaffUser);
+  const safeUsers: StaffUser[] = Array.from(usersByKey.values()).map(toPublicStaffUser);
 
   return NextResponse.json(
     {
       count: safeUsers.length,
       users: safeUsers,
+      source: dbUsers && dbUsers.length > 0 ? 'mysql' : 'memory_fallback',
     },
     { status: 200 }
   );
@@ -247,14 +394,14 @@ export async function POST(request: NextRequest) {
       password?: string;
       role?: StaffRole;
       location?: LocationName | 'ALL';
+      isActive?: boolean;
       actorEmail?: string;
       actorRole?: StaffRole;
     };
 
-    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
-    const actorRole = body.actorRole;
+    const { actorEmail, actorRole } = resolveActor(request, body);
 
-    if (!hasPermission(actorRole, 'MANAGE_STAFF') || !actorRole) {
+    if (actorRole !== 'SUPER_ADMIN' && !hasPermission(actorRole, 'MANAGE_STAFF')) {
       recordAuditLog({
         actorEmail,
         actorRole: actorRole ?? 'SYSTEM',
@@ -264,15 +411,10 @@ export async function POST(request: NextRequest) {
         details: `Blocked staff creation attempt by role ${actorRole ?? 'NONE'}.`,
       });
       return NextResponse.json(
-        {
-          error:
-            'Forbidden: Only SUPER_ADMIN or ADMIN accounts can create staff users.',
-        },
+        { error: 'Forbidden: Only SUPER_ADMIN accounts can create staff users.' },
         { status: 403 }
       );
     }
-
-    const verifiedRole: StaffRole = actorRole;
 
     const fullName = body.fullName?.trim() ?? '';
     const email = body.email?.trim().toLowerCase() ?? '';
@@ -280,21 +422,15 @@ export async function POST(request: NextRequest) {
     const role = body.role;
     const location = body.location ?? 'ALL';
 
-    if (!fullName || !email || password.length < 6) {
+    if (!fullName || !email || password.length < 8) {
       return NextResponse.json(
-        {
-          error:
-            'Full name, email, and a password (min 6 chars) are required.',
-        },
+        { error: 'Full name, email, and a password (min 8 chars) are required.' },
         { status: 400 }
       );
     }
 
     if (!role || !VALID_ROLES.includes(role)) {
-      return NextResponse.json(
-        { error: 'Invalid staff role selected.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Invalid staff role selected.' }, { status: 400 });
     }
 
     if (!VALID_LOCATIONS.includes(location)) {
@@ -306,9 +442,7 @@ export async function POST(request: NextRequest) {
 
     const dbUsers = await tryLoadStaffUsersFromMySql();
     const existsInDb = dbUsers?.some((u) => u.email.toLowerCase() === email);
-    const existsInMemory = staffStore.some(
-      (u) => u.email.toLowerCase() === email
-    );
+    const existsInMemory = staffStore.some((u) => u.email.toLowerCase() === email);
     if (existsInDb || existsInMemory) {
       return NextResponse.json(
         { error: 'A staff account with that email already exists.' },
@@ -317,12 +451,12 @@ export async function POST(request: NextRequest) {
     }
 
     const newUser: StoredStaffUser = {
-      id: `STF-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+      id: `STF-${Date.now()}-${crypto.randomInt(100, 999)}`,
       fullName,
       email,
       role,
       location,
-      isActive: true,
+      isActive: body.isActive !== false,
       createdAt: new Date().toISOString(),
       passwordHash: hashPassword(password),
     };
@@ -332,7 +466,7 @@ export async function POST(request: NextRequest) {
 
     recordAuditLog({
       actorEmail,
-      actorRole: verifiedRole,
+      actorRole: actorRole!,
       action: 'STAFF_USER_CREATED',
       entityType: 'STAFF',
       entityId: newUser.id,
@@ -349,10 +483,7 @@ export async function POST(request: NextRequest) {
     );
   } catch (err) {
     console.error('[staff] POST failed:', err);
-    return NextResponse.json(
-      { error: 'Invalid staff creation payload.' },
-      { status: 400 }
-    );
+    return NextResponse.json({ error: 'Invalid staff creation payload.' }, { status: 400 });
   }
 }
 
@@ -360,6 +491,9 @@ export async function PATCH(request: NextRequest) {
   try {
     const body = (await request.json()) as {
       id?: string;
+      userId?: string;
+      targetEmail?: string;
+      action?: 'UPDATE_PROFILE' | 'CHANGE_PASSWORD';
       fullName?: string;
       email?: string;
       password?: string;
@@ -370,46 +504,47 @@ export async function PATCH(request: NextRequest) {
       actorRole?: StaffRole;
     };
 
-    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
-    const actorRole = body.actorRole;
+    const { actorEmail, actorRole } = resolveActor(request, body);
 
-    if (!hasPermission(actorRole, 'MANAGE_STAFF') || !actorRole) {
+    if (actorRole !== 'SUPER_ADMIN' && !hasPermission(actorRole, 'MANAGE_STAFF')) {
       return NextResponse.json(
-        {
-          error:
-            'Forbidden: Only SUPER_ADMIN or ADMIN accounts can update staff users.',
-        },
+        { error: 'Forbidden: Only SUPER_ADMIN accounts can update staff users.' },
         { status: 403 }
       );
     }
 
-    const targetId = body.id?.trim() ?? '';
-    if (!targetId) {
-      return NextResponse.json(
-        { error: 'Staff ID is required.' },
-        { status: 400 }
-      );
+    const targetId = (body.id || body.userId || '').trim();
+    const targetEmail = body.targetEmail?.trim().toLowerCase() ?? '';
+    if (!targetId && !targetEmail) {
+      return NextResponse.json({ error: 'Staff ID or email is required.' }, { status: 400 });
     }
 
-    const dbUsers = await tryLoadStaffUsersFromMySql();
-    if (dbUsers && dbUsers.length > 0) {
-      for (const dbUser of dbUsers) {
-        upsertInMemoryStaffUser(dbUser);
-      }
-    }
+    await tryLoadStaffUsersFromMySql();
 
-    const index = staffStore.findIndex((u) => u.id === targetId);
+    const index = staffStore.findIndex(
+      (u) =>
+        (targetId && u.id === targetId) ||
+        (targetEmail && u.email.toLowerCase() === targetEmail)
+    );
     if (index === -1) {
-      return NextResponse.json(
-        { error: 'Staff account not found.' },
-        { status: 404 }
-      );
+      return NextResponse.json({ error: 'Staff account not found.' }, { status: 404 });
     }
 
     const current = staffStore[index];
     const nextEmail = body.email
       ? body.email.trim().toLowerCase()
       : current.email.trim().toLowerCase();
+
+    const emailTaken = staffStore.some(
+      (u, idx) => idx !== index && u.email.toLowerCase() === nextEmail
+    );
+    if (emailTaken) {
+      return NextResponse.json(
+        { error: 'Another staff account already uses that email.' },
+        { status: 409 }
+      );
+    }
+
     const nextRole =
       body.role && VALID_ROLES.includes(body.role) ? body.role : current.role;
     const nextLocation =
@@ -417,15 +552,17 @@ export async function PATCH(request: NextRequest) {
         ? body.location
         : current.location;
 
+    let passwordChanged = false;
     let nextPasswordHash = current.passwordHash;
     if (typeof body.password === 'string' && body.password.trim().length > 0) {
-      if (body.password.trim().length < 6) {
+      if (body.password.trim().length < 8) {
         return NextResponse.json(
-          { error: 'New password must be at least 6 characters.' },
+          { error: 'New password must be at least 8 characters.' },
           { status: 400 }
         );
       }
       nextPasswordHash = hashPassword(body.password.trim());
+      passwordChanged = true;
     }
 
     const updatedUser: StoredStaffUser = {
@@ -437,8 +574,7 @@ export async function PATCH(request: NextRequest) {
       email: nextEmail,
       role: nextRole,
       location: nextLocation,
-      isActive:
-        typeof body.isActive === 'boolean' ? body.isActive : current.isActive,
+      isActive: typeof body.isActive === 'boolean' ? body.isActive : current.isActive,
       passwordHash: nextPasswordHash,
     };
 
@@ -447,14 +583,13 @@ export async function PATCH(request: NextRequest) {
 
     recordAuditLog({
       actorEmail,
-      actorRole,
-      action:
-        typeof body.password === 'string' && body.password.trim().length > 0
-          ? 'STAFF_PASSWORD_UPDATED'
-          : 'STAFF_USER_UPDATED',
+      actorRole: actorRole!,
+      action: passwordChanged ? 'STAFF_PASSWORD_UPDATED' : 'STAFF_USER_UPDATED',
       entityType: 'STAFF',
       entityId: updatedUser.id,
-      details: `Updated staff account ${updatedUser.email} (${updatedUser.role} • ${updatedUser.location}).`,
+      details: passwordChanged
+        ? `Updated password for staff account ${updatedUser.email}.`
+        : `Updated staff account ${updatedUser.email} (${updatedUser.role} • ${updatedUser.location}).`,
     });
 
     return NextResponse.json(
@@ -467,10 +602,7 @@ export async function PATCH(request: NextRequest) {
     );
   } catch (err) {
     console.error('[staff] PATCH failed:', err);
-    return NextResponse.json(
-      { error: 'Invalid staff update payload.' },
-      { status: 400 }
-    );
+    return NextResponse.json({ error: 'Invalid staff update payload.' }, { status: 400 });
   }
 }
 
@@ -478,8 +610,8 @@ export async function DELETE(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     let targetId = searchParams.get('id')?.trim() ?? '';
-    let actorEmail = 'anonymous@abmatos.com';
-    let actorRole: StaffRole | undefined;
+    let bodyActorEmail: string | undefined;
+    let bodyActorRole: StaffRole | undefined;
 
     try {
       const body = (await request.json()) as {
@@ -487,60 +619,62 @@ export async function DELETE(request: NextRequest) {
         actorEmail?: string;
         actorRole?: StaffRole;
       };
-      if (!targetId && body.id) {
-        targetId = body.id.trim();
-      }
-      if (body.actorEmail) actorEmail = body.actorEmail.trim();
-      if (body.actorRole) actorRole = body.actorRole;
+      if (!targetId && body.id) targetId = body.id.trim();
+      bodyActorEmail = body.actorEmail;
+      bodyActorRole = body.actorRole;
     } catch {
       // Allow query-only DELETE requests
     }
 
-    if (!hasPermission(actorRole, 'MANAGE_STAFF') || !actorRole) {
+    const { actorEmail, actorRole } = resolveActor(request, {
+      actorEmail: bodyActorEmail,
+      actorRole: bodyActorRole,
+    });
+
+    if (actorRole !== 'SUPER_ADMIN' && !hasPermission(actorRole, 'MANAGE_STAFF')) {
       return NextResponse.json(
-        {
-          error:
-            'Forbidden: Only SUPER_ADMIN or ADMIN accounts can delete staff users.',
-        },
+        { error: 'Forbidden: Only SUPER_ADMIN accounts can delete staff users.' },
         { status: 403 }
       );
     }
 
     if (!targetId) {
+      return NextResponse.json({ error: 'Staff ID is required.' }, { status: 400 });
+    }
+
+    await tryLoadStaffUsersFromMySql();
+
+    const targetUser = staffStore.find((u) => u.id === targetId);
+    if (targetUser && targetUser.email.toLowerCase() === actorEmail.toLowerCase()) {
       return NextResponse.json(
-        { error: 'Staff ID is required.' },
+        { error: 'You cannot delete the currently signed-in Super Admin account.' },
         { status: 400 }
       );
     }
 
-    const dbUsers = await tryLoadStaffUsersFromMySql();
-    if (dbUsers && dbUsers.length > 0) {
-      for (const dbUser of dbUsers) {
-        upsertInMemoryStaffUser(dbUser);
-      }
-    }
-
     const idx = staffStore.findIndex((u) => u.id === targetId);
-    if (idx !== -1) {
+    const removedInMemory = idx !== -1;
+    if (removedInMemory) {
       staffStore.splice(idx, 1);
     }
-    await tryDeleteStaffUserFromMySql(targetId);
+    const deletedInDb = await tryDeleteStaffUserFromMySql(targetId);
+
+    if (!removedInMemory && !deletedInDb) {
+      return NextResponse.json({ error: 'Staff account not found.' }, { status: 404 });
+    }
 
     recordAuditLog({
       actorEmail,
-      actorRole,
+      actorRole: actorRole!,
       action: 'STAFF_USER_DELETED',
       entityType: 'STAFF',
       entityId: targetId,
-      details: `Deleted staff account ${targetId}.`,
+      details: `Deleted staff account ${targetUser?.email ?? targetId}.`,
     });
 
     return NextResponse.json({ message: 'Staff user deleted.' }, { status: 200 });
   } catch (err) {
     console.error('[staff] DELETE failed:', err);
-    return NextResponse.json(
-      { error: 'Could not delete staff user.' },
-      { status: 400 }
-    );
+    return NextResponse.json({ error: 'Could not delete staff user.' }, { status: 400 });
   }
 }

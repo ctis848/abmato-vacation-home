@@ -1,9 +1,27 @@
 import crypto from 'crypto';
+import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import { LocationName, StaffRole, StaffUser } from '@/types/booking';
 import { createMySqlConnection } from '@/lib/db';
 import { hasPermission } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
+
+interface StaffUserRow extends RowDataPacket {
+  id: string;
+  full_name: string;
+  email: string;
+  password_hash: string | null;
+  role: string;
+  location: string;
+  is_active: number | boolean;
+  created_at: Date | string;
+}
+
+interface SessionPayload {
+  email: string;
+  role: StaffRole;
+  exp: number;
+}
 
 const VALID_ROLES: StaffRole[] = [
   'SUPER_ADMIN',
@@ -20,8 +38,87 @@ const VALID_LOCATIONS: Array<LocationName | 'ALL'> = [
   'Ogbomoso',
 ];
 
+const SESSION_COOKIE_NAMES = ['abmato_staff_session', 'staff_session'];
+const AUTH_SECRET =
+  process.env.STAFF_SESSION_SECRET ||
+  process.env.NEXTAUTH_SECRET ||
+  crypto.createHash('sha256').update('abmato-pms-local-dev-secret').digest('hex');
+
 function hashPassword(password: string): string {
-  return crypto.createHash('sha256').update(password.trim()).digest('hex');
+  const clean = password.trim();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(clean, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifySignedSessionToken(token: string): SessionPayload | null {
+  const dotIdx = token.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+
+  const expectedSig = crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(encoded)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf8')
+    ) as SessionPayload;
+    if (!parsed?.email || !parsed?.role || typeof parsed.exp !== 'number') {
+      return null;
+    }
+    if (Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function resolveActor(
+  request: NextRequest,
+  body?: { actorEmail?: string; actorRole?: StaffRole }
+): { actorEmail: string; actorRole?: StaffRole; authenticated: boolean } {
+  for (const cookieName of SESSION_COOKIE_NAMES) {
+    const rawCookie = request.cookies.get(cookieName)?.value;
+    if (!rawCookie) continue;
+    const verified = verifySignedSessionToken(rawCookie);
+    if (verified) {
+      return {
+        actorEmail: verified.email.trim().toLowerCase(),
+        actorRole: verified.role,
+        authenticated: true,
+      };
+    }
+  }
+
+  return {
+    actorEmail: body?.actorEmail?.trim().toLowerCase() || 'anonymous@abmatos.com',
+    actorRole: body?.actorRole,
+    authenticated: false,
+  };
+}
+
+function toPublicStaffUser(row: StaffUserRow): StaffUser {
+  return {
+    id: String(row.id),
+    fullName: String(row.full_name),
+    email: String(row.email).trim().toLowerCase(),
+    role: String(row.role) as StaffRole,
+    location: String(row.location) as LocationName | 'ALL',
+    isActive: Boolean(row.is_active),
+    createdAt:
+      row.created_at instanceof Date
+        ? row.created_at.toISOString()
+        : String(row.created_at),
+  };
 }
 
 export async function GET(
@@ -45,7 +142,7 @@ export async function GET(
     }
 
     try {
-      const [rows] = await conn.execute(
+      const [rows] = await conn.execute<StaffUserRow[]>(
         `SELECT id, full_name, email, role, location, is_active, created_at
          FROM staff_users
          WHERE id = ?
@@ -60,25 +157,15 @@ export async function GET(
         );
       }
 
-      const row = rows[0] as Record<string, unknown>;
-      const user: StaffUser = {
-        id: String(row.id),
-        fullName: String(row.full_name),
-        email: String(row.email).trim().toLowerCase(),
-        role: String(row.role) as StaffRole,
-        location: String(row.location) as LocationName | 'ALL',
-        isActive: Boolean(row.is_active),
-        createdAt:
-          row.created_at instanceof Date
-            ? row.created_at.toISOString()
-            : String(row.created_at),
-      };
-
-      return NextResponse.json({ user }, { status: 200 });
+      return NextResponse.json(
+        { user: toPublicStaffUser(rows[0]) },
+        { status: 200 }
+      );
     } finally {
       await conn.end();
     }
-  } catch {
+  } catch (err) {
+    console.error('[staff/[id]] GET failed:', err);
     return NextResponse.json(
       { error: 'Failed to retrieve staff account.' },
       { status: 500 }
@@ -101,7 +188,7 @@ export async function PATCH(
       );
     }
 
-    const body = (await request.json()) as {
+    let body: {
       fullName?: string;
       email?: string;
       password?: string;
@@ -112,10 +199,18 @@ export async function PATCH(
       actorRole?: StaffRole;
     };
 
-    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
-    const actorRole = body.actorRole;
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return NextResponse.json(
+        { error: 'Invalid JSON request body.' },
+        { status: 400 }
+      );
+    }
 
-    if (!hasPermission(actorRole, 'MANAGE_STAFF') || !actorRole) {
+    const { actorEmail, actorRole } = resolveActor(request, body);
+
+    if (actorRole !== 'SUPER_ADMIN' && !hasPermission(actorRole, 'MANAGE_STAFF')) {
       recordAuditLog({
         actorEmail,
         actorRole: actorRole ?? 'SYSTEM',
@@ -125,10 +220,7 @@ export async function PATCH(
         details: `Blocked staff update attempt by role ${actorRole ?? 'NONE'}.`,
       });
       return NextResponse.json(
-        {
-          error:
-            'Forbidden: Only SUPER_ADMIN or ADMIN accounts can update staff users.',
-        },
+        { error: 'Forbidden: Only SUPER_ADMIN accounts can update staff users.' },
         { status: 403 }
       );
     }
@@ -142,7 +234,7 @@ export async function PATCH(
     }
 
     try {
-      const [existingRows] = await conn.execute(
+      const [existingRows] = await conn.execute<StaffUserRow[]>(
         `SELECT id, full_name, email, password_hash, role, location, is_active, created_at
          FROM staff_users
          WHERE id = ?
@@ -157,7 +249,7 @@ export async function PATCH(
         );
       }
 
-      const current = existingRows[0] as Record<string, unknown>;
+      const current = existingRows[0];
       const nextFullName =
         typeof body.fullName === 'string' && body.fullName.trim()
           ? body.fullName.trim()
@@ -179,21 +271,32 @@ export async function PATCH(
           ? body.isActive
           : Boolean(current.is_active);
 
+      const [conflictRows] = await conn.execute<RowDataPacket[]>(
+        `SELECT id FROM staff_users WHERE LOWER(email) = ? AND id <> ? LIMIT 1`,
+        [nextEmail, targetId]
+      );
+      if (Array.isArray(conflictRows) && conflictRows.length > 0) {
+        return NextResponse.json(
+          { error: 'Another staff account already uses that email.' },
+          { status: 409 }
+        );
+      }
+
       const hasPasswordUpdate =
         typeof body.password === 'string' && body.password.trim().length > 0;
       let nextPasswordHash = String(current.password_hash ?? '');
 
       if (hasPasswordUpdate) {
-        if (body.password!.trim().length < 6) {
+        if (body.password!.trim().length < 8) {
           return NextResponse.json(
-            { error: 'New password must be at least 6 characters.' },
+            { error: 'New password must be at least 8 characters.' },
             { status: 400 }
           );
         }
         nextPasswordHash = hashPassword(body.password!);
       }
 
-      await conn.execute(
+      await conn.execute<ResultSetHeader>(
         `UPDATE staff_users
          SET full_name = ?,
              email = ?,
@@ -215,13 +318,15 @@ export async function PATCH(
 
       recordAuditLog({
         actorEmail,
-        actorRole,
+        actorRole: actorRole!,
         action: hasPasswordUpdate
           ? 'STAFF_PASSWORD_UPDATED'
           : 'STAFF_USER_UPDATED',
         entityType: 'STAFF',
         entityId: targetId,
-        details: `Updated staff account ${nextEmail} (${nextRole} • ${nextLocation}).`,
+        details: hasPasswordUpdate
+          ? `Updated password for staff account ${nextEmail}.`
+          : `Updated staff account ${nextEmail} (${nextRole} • ${nextLocation}).`,
       });
 
       const user: StaffUser = {
@@ -238,19 +343,17 @@ export async function PATCH(
       };
 
       return NextResponse.json(
-        {
-          message: 'Staff account updated.',
-          user,
-        },
+        { message: 'Staff account updated.', user },
         { status: 200 }
       );
     } finally {
       await conn.end();
     }
-  } catch {
+  } catch (err) {
+    console.error('[staff/[id]] PATCH failed:', err);
     return NextResponse.json(
-      { error: 'Invalid staff update payload.' },
-      { status: 400 }
+      { error: 'Failed to update staff account.' },
+      { status: 500 }
     );
   }
 }
@@ -270,26 +373,21 @@ export async function DELETE(
       );
     }
 
-    let actorEmail = 'anonymous@abmatos.com';
-    let actorRole: StaffRole | undefined;
-
+    let body: { actorEmail?: string; actorRole?: StaffRole } | undefined;
     try {
-      const body = (await request.json()) as {
+      body = (await request.json()) as {
         actorEmail?: string;
         actorRole?: StaffRole;
       };
-      if (body.actorEmail) actorEmail = body.actorEmail.trim();
-      if (body.actorRole) actorRole = body.actorRole;
     } catch {
-      // Allow DELETE without body
+      body = undefined;
     }
 
-    if (!hasPermission(actorRole, 'MANAGE_STAFF') || !actorRole) {
+    const { actorEmail, actorRole } = resolveActor(request, body);
+
+    if (actorRole !== 'SUPER_ADMIN' && !hasPermission(actorRole, 'MANAGE_STAFF')) {
       return NextResponse.json(
-        {
-          error:
-            'Forbidden: Only SUPER_ADMIN or ADMIN accounts can delete staff users.',
-        },
+        { error: 'Forbidden: Only SUPER_ADMIN accounts can delete staff users.' },
         { status: 403 }
       );
     }
@@ -303,16 +401,30 @@ export async function DELETE(
     }
 
     try {
-      const [result] = await conn.execute(
+      const [existingRows] = await conn.execute<StaffUserRow[]>(
+        `SELECT id, email FROM staff_users WHERE id = ? LIMIT 1`,
+        [targetId]
+      );
+      if (!Array.isArray(existingRows) || existingRows.length === 0) {
+        return NextResponse.json(
+          { error: 'Staff account not found.' },
+          { status: 404 }
+        );
+      }
+
+      const targetEmail = String(existingRows[0].email).trim().toLowerCase();
+      if (targetEmail === actorEmail.toLowerCase()) {
+        return NextResponse.json(
+          { error: 'You cannot delete the currently signed-in Super Admin account.' },
+          { status: 400 }
+        );
+      }
+
+      const [result] = await conn.execute<ResultSetHeader>(
         `DELETE FROM staff_users WHERE id = ?`,
         [targetId]
       );
-      const affectedRows =
-        typeof (result as { affectedRows?: number })?.affectedRows === 'number'
-          ? (result as { affectedRows: number }).affectedRows
-          : 0;
-
-      if (affectedRows === 0) {
+      if ((result.affectedRows ?? 0) === 0) {
         return NextResponse.json(
           { error: 'Staff account not found.' },
           { status: 404 }
@@ -321,11 +433,11 @@ export async function DELETE(
 
       recordAuditLog({
         actorEmail,
-        actorRole,
+        actorRole: actorRole!,
         action: 'STAFF_USER_DELETED',
         entityType: 'STAFF',
         entityId: targetId,
-        details: `Deleted staff account ${targetId}.`,
+        details: `Deleted staff account ${targetEmail}.`,
       });
 
       return NextResponse.json(
@@ -335,10 +447,11 @@ export async function DELETE(
     } finally {
       await conn.end();
     }
-  } catch {
+  } catch (err) {
+    console.error('[staff/[id]] DELETE failed:', err);
     return NextResponse.json(
       { error: 'Could not delete staff account.' },
-      { status: 400 }
+      { status: 500 }
     );
   }
 }
