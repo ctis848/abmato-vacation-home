@@ -20,6 +20,15 @@ interface VerifyPaymentBody {
   source?: 'INITIAL_BOOKING' | 'WALK_IN' | 'VERIFY_CALLBACK';
 }
 
+interface FlutterwaveTxData {
+  id?: number | string;
+  tx_ref?: string;
+  status?: string;
+  currency?: string;
+  amount?: number;
+  payment_type?: string;
+}
+
 function jsonNoStore(body: Record<string, unknown>, status: number) {
   return NextResponse.json(body, {
     status,
@@ -90,37 +99,73 @@ export async function POST(request: NextRequest) {
       ? String(body.transactionId).trim()
       : '';
 
-  const verifyUrl =
-    transactionId && /^\d+$/.test(transactionId)
-      ? `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(
-          transactionId
-        )}/verify`
-      : `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(
-          paymentReference
-        )}`;
-
   try {
-    const res = await fetch(verifyUrl, {
-      method: 'GET',
-      cache: 'no-store',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(FLUTTERWAVE_TIMEOUT_MS),
-    });
+    let resolvedTxId =
+      transactionId && /^\d+$/.test(transactionId) ? transactionId : '';
+
+    if (!resolvedTxId) {
+      const searchRes = await fetch(
+        `https://api.flutterwave.com/v3/transactions?tx_ref=${encodeURIComponent(
+          paymentReference
+        )}`,
+        {
+          method: 'GET',
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${secretKey}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(FLUTTERWAVE_TIMEOUT_MS),
+        }
+      );
+
+      const searchJson = (await searchRes.json().catch(() => null)) as {
+        status?: string;
+        data?: FlutterwaveTxData[];
+      } | null;
+
+      const matchedTx = Array.isArray(searchJson?.data)
+        ? searchJson.data.find(
+            (item) =>
+              String(item.tx_ref || '') === paymentReference &&
+              String(item.status || '').toLowerCase() === 'successful'
+          ) ?? searchJson.data[0]
+        : null;
+
+      if (matchedTx?.id !== undefined && matchedTx?.id !== null) {
+        resolvedTxId = String(matchedTx.id);
+      }
+    }
+
+    if (!resolvedTxId) {
+      return jsonNoStore(
+        {
+          verified: false,
+          error: 'No Flutterwave transaction ID found for reference.',
+        },
+        404
+      );
+    }
+
+    const res = await fetch(
+      `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(
+        resolvedTxId
+      )}/verify`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(FLUTTERWAVE_TIMEOUT_MS),
+      }
+    );
 
     const data = (await res.json().catch(() => null)) as {
       status?: string;
       message?: string;
-      data?: {
-        id?: number | string;
-        tx_ref?: string;
-        status?: string;
-        currency?: string;
-        amount?: number;
-        payment_type?: string;
-      };
+      data?: FlutterwaveTxData;
     } | null;
 
     const tx = data?.data;
@@ -192,17 +237,15 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const resolvedTxId =
-      tx.id !== undefined && tx.id !== null
-        ? String(tx.id)
-        : transactionId || null;
+    const finalTxId =
+      tx.id !== undefined && tx.id !== null ? String(tx.id) : resolvedTxId;
 
     const verifiedAt = new Date().toISOString();
     const logSource = body.source ?? 'VERIFY_CALLBACK';
 
     const settlement = await settleFlutterwavePaymentInMySql({
       paymentReference,
-      transactionId: resolvedTxId,
+      transactionId: finalTxId,
       bookingReference: body.bookingReference ?? null,
       amountNGN: settledAmountNGN,
       currency: 'NGN',
@@ -236,7 +279,7 @@ export async function POST(request: NextRequest) {
         liveGateway: true,
         gateway: 'Flutterwave',
         paymentReference,
-        transactionId: resolvedTxId,
+        transactionId: finalTxId,
         amountNGN: settledAmountNGN,
         verifiedAt,
         settlement,

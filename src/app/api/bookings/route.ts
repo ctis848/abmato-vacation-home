@@ -1,9 +1,8 @@
 import crypto from 'node:crypto';
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
-import mysql from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import { ABMATO_PROPERTIES } from '@/data/properties';
-import { createMySqlConnection } from '@/lib/db';
+import { createMySqlConnection, getMySqlPool } from '@/lib/db';
 import {
   calculateBookingQuote,
   calculateNights,
@@ -27,33 +26,6 @@ const HOLD_MINUTES = 15;
 type BookingLifecycleStatus = BookingStatus | 'PENDING_HOLD';
 
 const confirmedBookings: BookingRecord[] = [];
-
-let dbPool: mysql.Pool | null = null;
-
-function getDbPool(): mysql.Pool | null {
-  const host = process.env.DATABASE_HOST;
-  const user = process.env.DATABASE_USER;
-  const password = process.env.DATABASE_PASSWORD;
-  const database = process.env.DATABASE_NAME;
-  if (!host || !user || !database) return null;
-
-  if (!dbPool) {
-    dbPool = mysql.createPool({
-      host,
-      port: Number(process.env.DATABASE_PORT || 3306),
-      user,
-      password,
-      database,
-      waitForConnections: true,
-      connectionLimit: 5,
-      ssl:
-        process.env.DATABASE_SSL === 'true'
-          ? { rejectUnauthorized: false }
-          : undefined,
-    });
-  }
-  return dbPool;
-}
 
 interface CreateBookingRequestBody {
   unitId?: string;
@@ -176,7 +148,10 @@ function mapBookingRows(rows: MySqlBookingRow[]): BookingRecord[] {
   return mapped;
 }
 
-async function fetchBookingsFromMySql(): Promise<BookingRecord[]> {
+async function fetchBookingsFromMySql(): Promise<{
+  bookings: BookingRecord[];
+  dbError: string | null;
+}> {
   const querySql = `SELECT
     b.booking_reference, b.unit_id, b.guest_full_name, b.guest_email,
     b.guest_phone, b.guest_country, b.special_requests, b.check_in,
@@ -189,33 +164,40 @@ async function fetchBookingsFromMySql(): Promise<BookingRecord[]> {
   ORDER BY b.id DESC
   LIMIT 200`;
 
-  const pool = getDbPool();
+  const pool = getMySqlPool();
   if (pool) {
     try {
       const [rows] = await pool.query<MySqlBookingRow[]>(querySql);
-      return mapBookingRows(rows);
-    } catch {
-      return [];
+      return { bookings: mapBookingRows(rows), dbError: null };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'MySQL query failed';
+      console.error('[api/bookings] pool query failed:', err);
+      return { bookings: [], dbError: message };
     }
   }
 
   const connection = await createMySqlConnection();
   if (!connection) {
-    return [];
+    return { bookings: [], dbError: 'Database connection unavailable' };
   }
 
   try {
     const [rows] = await connection.execute<MySqlBookingRow[]>(querySql);
-    return mapBookingRows(rows);
-  } catch {
-    return [];
+    return { bookings: mapBookingRows(rows), dbError: null };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'MySQL execute failed';
+    console.error('[api/bookings] connection execute failed:', err);
+    return { bookings: [], dbError: message };
   } finally {
     await connection.end();
   }
 }
 
-async function getMergedBookings(): Promise<BookingRecord[]> {
-  const dbBookings = await fetchBookingsFromMySql();
+async function getMergedBookings(): Promise<{
+  bookings: BookingRecord[];
+  dbError: string | null;
+}> {
+  const { bookings: dbBookings, dbError } = await fetchBookingsFromMySql();
   const byRef = new Map<string, BookingRecord>();
 
   for (const b of confirmedBookings) {
@@ -225,16 +207,17 @@ async function getMergedBookings(): Promise<BookingRecord[]> {
     byRef.set(b.bookingReference.toUpperCase(), b);
   }
 
-  return Array.from(byRef.values()).sort((a, b) =>
+  const merged = Array.from(byRef.values()).sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt)
   );
+  return { bookings: merged, dbError };
 }
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const reference = searchParams.get('reference')?.trim();
   const email = searchParams.get('email')?.trim();
-  const allBookings = await getMergedBookings();
+  const { bookings: allBookings, dbError } = await getMergedBookings();
 
   if (reference) {
     const refLower = reference.toLowerCase();
@@ -245,11 +228,11 @@ export async function GET(request: NextRequest) {
     );
     if (!match) {
       return NextResponse.json(
-        { error: `No booking found for reference ${reference}.` },
+        { error: `No booking found for reference ${reference}.`, dbError },
         { status: 404 }
       );
     }
-    return NextResponse.json({ booking: match }, { status: 200 });
+    return NextResponse.json({ booking: match, dbError }, { status: 200 });
   }
 
   if (email) {
@@ -260,6 +243,7 @@ export async function GET(request: NextRequest) {
       {
         count: matches.length,
         bookings: matches,
+        dbError,
       },
       { status: 200 }
     );
@@ -269,6 +253,7 @@ export async function GET(request: NextRequest) {
     {
       count: allBookings.length,
       bookings: allBookings,
+      dbError,
     },
     { status: 200 }
   );
@@ -355,7 +340,7 @@ export async function POST(request: NextRequest) {
     const initialStatus: BookingLifecycleStatus =
       bookingSource === 'WALK_IN' ? 'CONFIRMED' : 'PENDING_HOLD';
 
-    const pool = getDbPool();
+    const pool = getMySqlPool();
     if (!pool) {
       const unitWithLiveLocks = getEffectiveUnitAvailability(baseUnit);
       const availability = isDateRangeAvailable(
@@ -440,7 +425,6 @@ export async function POST(request: NextRequest) {
     try {
       await conn.beginTransaction();
 
-      // 1. Idempotency guard
       const [existingKeys] = await conn.query<RowDataPacket[]>(
         `SELECT request_hash, response_status, response_json
          FROM idempotency_keys
@@ -466,7 +450,6 @@ export async function POST(request: NextRequest) {
         return NextResponse.json(cached, { status: Number(row.response_status) });
       }
 
-      // 2. Expire stale holds on target dates, then lock rows
       const placeholders = stayDates.map(() => '?').join(', ');
       await conn.execute(
         `UPDATE inventory_calendar
@@ -502,7 +485,6 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      // 3. Upsert guest profile
       const normalizedEmail = email.toLowerCase();
       const [existingGuests] = await conn.query<RowDataPacket[]>(
         `SELECT id FROM guest_profiles WHERE email = ? LIMIT 1`,
@@ -520,7 +502,6 @@ export async function POST(request: NextRequest) {
         guestId = insGuest.insertId;
       }
 
-      // 4. Insert booking aligned with existing MySQL columns
       const [insertBookingResult] = await conn.execute<ResultSetHeader>(
         `INSERT INTO bookings (
           booking_reference, unit_id, guest_full_name, guest_email, guest_phone,
@@ -551,7 +532,6 @@ export async function POST(request: NextRequest) {
       );
       const bookingId = insertBookingResult.insertId;
 
-      // 5. Claim stay dates in inventory_calendar
       const calendarState = initialStatus === 'CONFIRMED' ? 'BOOKED' : 'HELD';
       const holdToken = crypto.randomUUID();
       for (const stayDate of stayDates) {
@@ -581,7 +561,6 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // 6. Save immutable price snapshot
       const chargedAmount = convertFromNGN(
         quote.totalAmountNGN,
         displayCurrency
@@ -613,7 +592,6 @@ export async function POST(request: NextRequest) {
         ]
       );
 
-      // 7. Seed ROOM_CHARGE folio row
       await conn.execute(
         `INSERT INTO folio_entries (
           booking_id, entry_type, description, amount_minor, currency, created_by
@@ -626,7 +604,6 @@ export async function POST(request: NextRequest) {
         ]
       );
 
-      // 8. Record payment_transactions row
       const txStatus = initialStatus === 'CONFIRMED' ? 'SUCCESS' : 'PENDING';
       await conn.execute(
         `INSERT INTO payment_transactions (
@@ -671,7 +648,6 @@ export async function POST(request: NextRequest) {
         booking: record,
       };
 
-      // 9. Enqueue outbox event + persist idempotency response
       await conn.execute(
         `INSERT INTO outbox_events (event_type, aggregate_type, aggregate_id, payload_json)
          VALUES ('BOOKING_CREATED', 'BOOKING', ?, CAST(? AS JSON))`,

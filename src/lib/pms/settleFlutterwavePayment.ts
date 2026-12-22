@@ -1,8 +1,9 @@
-import mysql from 'mysql2/promise';
+import type { RowDataPacket } from 'mysql2/promise';
+import { getMySqlPool } from '@/lib/db';
 
 export interface FlutterwaveSettlementInput {
-  paymentReference: string; // tx_ref
-  transactionId?: string | null; // Flutterwave data.id
+  paymentReference: string;
+  transactionId?: string | null;
   bookingReference?: string | null;
   amountNGN: number;
   currency?: string;
@@ -20,39 +21,13 @@ export interface FlutterwaveSettlementResult {
   bookingReference: string | null;
   bookingStatus: string | null;
   ledgerInserted: boolean;
-}
-
-let pool: mysql.Pool | null = null;
-
-function getDbPool(): mysql.Pool | null {
-  const host = process.env.DATABASE_HOST;
-  const user = process.env.DATABASE_USER;
-  const password = process.env.DATABASE_PASSWORD;
-  const database = process.env.DATABASE_NAME;
-  if (!host || !user || !database) return null;
-
-  if (!pool) {
-    pool = mysql.createPool({
-      host,
-      port: Number(process.env.DATABASE_PORT || 3306),
-      user,
-      password,
-      database,
-      waitForConnections: true,
-      connectionLimit: 5,
-      ssl:
-        process.env.DATABASE_SSL === 'true'
-          ? { rejectUnauthorized: false }
-          : undefined,
-    });
-  }
-  return pool;
+  error?: string;
 }
 
 export async function settleFlutterwavePaymentInMySql(
   input: FlutterwaveSettlementInput
 ): Promise<FlutterwaveSettlementResult> {
-  const db = getDbPool();
+  const db = getMySqlPool();
   if (!db) {
     return {
       settled: false,
@@ -60,6 +35,7 @@ export async function settleFlutterwavePaymentInMySql(
       bookingReference: input.bookingReference ?? null,
       bookingStatus: null,
       ledgerInserted: false,
+      error: 'Database pool unavailable.',
     };
   }
 
@@ -73,14 +49,13 @@ export async function settleFlutterwavePaymentInMySql(
     const currency = (input.currency || 'NGN').toUpperCase();
     const amountMinor = Math.round(Math.max(0, input.amountNGN) * 100);
 
-    // 1. Resolve booking by booking_reference (if provided) or payment_transactions
     let bookingId: number | null = null;
     let bookingReference: string | null =
       input.bookingReference?.trim().toUpperCase() || null;
     let currentBookingStatus: string | null = null;
 
     if (bookingReference) {
-      const [rows] = await conn.query<mysql.RowDataPacket[]>(
+      const [rows] = await conn.query<RowDataPacket[]>(
         `SELECT id, booking_reference, status
          FROM bookings
          WHERE booking_reference = ?
@@ -96,7 +71,7 @@ export async function settleFlutterwavePaymentInMySql(
     }
 
     if (!bookingId) {
-      const [txRows] = await conn.query<mysql.RowDataPacket[]>(
+      const [txRows] = await conn.query<RowDataPacket[]>(
         `SELECT pt.booking_id, b.booking_reference, b.status
          FROM payment_transactions pt
          JOIN bookings b ON b.id = pt.booking_id
@@ -112,12 +87,30 @@ export async function settleFlutterwavePaymentInMySql(
       }
     }
 
-    // 2. Deduplicate folio PAYMENT entry by provider_ref
+    if (!bookingId) {
+      const refMatch = /ABM-\d{4}-\d+/i.exec(txRef);
+      if (refMatch) {
+        const [rows] = await conn.query<RowDataPacket[]>(
+          `SELECT id, booking_reference, status
+           FROM bookings
+           WHERE booking_reference = ?
+           LIMIT 1
+           FOR UPDATE`,
+          [refMatch[0].toUpperCase()]
+        );
+        if (rows.length > 0) {
+          bookingId = Number(rows[0].id);
+          bookingReference = String(rows[0].booking_reference);
+          currentBookingStatus = String(rows[0].status);
+        }
+      }
+    }
+
     let ledgerInserted = false;
     let alreadySettled = false;
 
     if (bookingId) {
-      const [existingFolio] = await conn.query<mysql.RowDataPacket[]>(
+      const [existingFolio] = await conn.query<RowDataPacket[]>(
         `SELECT id
          FROM folio_entries
          WHERE booking_id = ?
@@ -148,9 +141,8 @@ export async function settleFlutterwavePaymentInMySql(
         ledgerInserted = true;
       }
 
-      // 3. Keep legacy payment_transactions in sync if a row exists
-      const [existingTx] = await conn.query<mysql.RowDataPacket[]>(
-        `SELECT id
+      const [existingTx] = await conn.query<RowDataPacket[]>(
+        `SELECT id, gateway_status
          FROM payment_transactions
          WHERE payment_reference = ?
          LIMIT 1`,
@@ -158,6 +150,11 @@ export async function settleFlutterwavePaymentInMySql(
       );
 
       if (existingTx.length > 0) {
+        const existingStatus = String(existingTx[0].gateway_status || '');
+        const nextGatewayStatus =
+          existingStatus === 'SUCCESS' && status === 'FAILED'
+            ? 'SUCCESS'
+            : status;
         await conn.execute(
           `UPDATE payment_transactions
            SET gateway = 'Flutterwave',
@@ -165,7 +162,7 @@ export async function settleFlutterwavePaymentInMySql(
                amount_ngn = ?,
                gateway_status = ?
            WHERE id = ?`,
-          [currency, Math.round(input.amountNGN), status, existingTx[0].id]
+          [currency, Math.round(input.amountNGN), nextGatewayStatus, existingTx[0].id]
         );
       } else {
         await conn.execute(
@@ -184,7 +181,6 @@ export async function settleFlutterwavePaymentInMySql(
         );
       }
 
-      // 4. Promote booking & inventory_calendar on SUCCESS
       if (status === 'SUCCESS') {
         if (
           currentBookingStatus === 'PENDING_HOLD' ||
@@ -206,7 +202,6 @@ export async function settleFlutterwavePaymentInMySql(
         );
       }
 
-      // 5. Record transactional outbox event on new settlement
       if (ledgerInserted) {
         await conn.execute(
           `INSERT INTO outbox_events (event_type, aggregate_type, aggregate_id, payload_json)
@@ -228,11 +223,12 @@ export async function settleFlutterwavePaymentInMySql(
 
     await conn.commit();
     return {
-      settled: status === 'SUCCESS',
+      settled: status === 'SUCCESS' && Boolean(bookingId),
       alreadySettled,
       bookingReference,
       bookingStatus: currentBookingStatus,
       ledgerInserted,
+      error: bookingId ? undefined : 'No matching booking row found for settlement.',
     };
   } catch (err) {
     try {
@@ -240,6 +236,7 @@ export async function settleFlutterwavePaymentInMySql(
     } catch {
       // Ignore rollback error
     }
+    const message = err instanceof Error ? err.message : 'Settlement failed.';
     console.error('[settleFlutterwavePaymentInMySql] failed:', err);
     return {
       settled: false,
@@ -247,6 +244,7 @@ export async function settleFlutterwavePaymentInMySql(
       bookingReference: input.bookingReference ?? null,
       bookingStatus: null,
       ledgerInserted: false,
+      error: message,
     };
   } finally {
     conn.release();
