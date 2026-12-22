@@ -1,8 +1,9 @@
 import mysql, { type Pool, type PoolConnection } from 'mysql2/promise';
 
 export interface DbConfig {
-  host: string;
-  port: number;
+  host?: string;
+  port?: number;
+  socketPath?: string;
   database: string;
   user: string;
   password: string;
@@ -15,27 +16,55 @@ declare global {
   var __abmatoMySqlPoolKey: string | undefined;
 }
 
+function parseBooleanEnv(value: string | undefined, fallback = false): boolean {
+  if (!value) return fallback;
+  const normalized = value.trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
+  if (['false', '0', 'no', 'off'].includes(normalized)) return false;
+  return fallback;
+}
+
 export function getMySqlConfig(): DbConfig | null {
-  const host = process.env.DATABASE_HOST?.trim();
+  const rawHost = process.env.DATABASE_HOST?.trim() || '';
+  const rawSocket = process.env.DATABASE_SOCKET?.trim() || '';
   const database = process.env.DATABASE_NAME?.trim();
   const user = process.env.DATABASE_USER?.trim();
 
-  if (!host || !database || !user) {
+  const socketPath =
+    rawSocket || (rawHost.startsWith('/cloudsql/') ? rawHost : undefined);
+
+  if (!database || !user || (!socketPath && !rawHost)) {
     return null;
   }
 
+  const password = process.env.DATABASE_PASSWORD ?? '';
+  const enableCleartextPlugin = parseBooleanEnv(
+    process.env.DATABASE_ALLOW_CLEARTEXT,
+    false
+  );
+
+  if (socketPath) {
+    return {
+      socketPath,
+      database,
+      user,
+      password,
+      ...(enableCleartextPlugin ? { enableCleartextPlugin: true } : {}),
+    };
+  }
+
   const parsedPort = Number(process.env.DATABASE_PORT || 3306);
-  const useSsl = process.env.DATABASE_SSL?.trim().toLowerCase() === 'true';
+  const port = Number.isFinite(parsedPort) ? parsedPort : 3306;
+  const useSsl = parseBooleanEnv(process.env.DATABASE_SSL, false);
 
   return {
-    host,
-    port: Number.isFinite(parsedPort) ? parsedPort : 3306,
+    host: rawHost,
+    port,
     database,
     user,
-    password: process.env.DATABASE_PASSWORD ?? '',
-    ...(useSsl
-      ? { ssl: { rejectUnauthorized: false }, enableCleartextPlugin: true }
-      : {}),
+    password,
+    ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+    ...(enableCleartextPlugin ? { enableCleartextPlugin: true } : {}),
   };
 }
 
@@ -46,8 +75,9 @@ export function getMySqlPool(): Pool | null {
   }
 
   const poolKey = JSON.stringify({
-    host: config.host,
-    port: config.port,
+    host: config.host ?? null,
+    port: config.port ?? null,
+    socketPath: config.socketPath ?? null,
     database: config.database,
     user: config.user,
     useSsl: Boolean(config.ssl),
@@ -59,14 +89,15 @@ export function getMySqlPool(): Pool | null {
   }
 
   const pool = mysql.createPool({
-    host: config.host,
-    port: config.port,
+    ...(config.socketPath
+      ? { socketPath: config.socketPath }
+      : { host: config.host, port: config.port }),
     database: config.database,
     user: config.user,
     password: config.password,
     ssl: config.ssl,
     enableCleartextPlugin: config.enableCleartextPlugin,
-    connectTimeout: 10000,
+    connectTimeout: 5000,
     waitForConnections: true,
     connectionLimit: 5,
     queueLimit: 0,
