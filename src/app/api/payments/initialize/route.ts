@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
-import mysql from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import { CurrencyCode, PaymentGateway } from '@/types/booking';
 import { convertFromNGN } from '@/lib/pricing';
+import { getMySqlPool } from '@/lib/db';
 
 const VALID_GATEWAYS: ReadonlySet<PaymentGateway> = new Set(['Flutterwave']);
 const VALID_CURRENCIES: ReadonlySet<CurrencyCode> = new Set([
@@ -15,33 +15,8 @@ const VALID_CURRENCIES: ReadonlySet<CurrencyCode> = new Set([
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const FLUTTERWAVE_TIMEOUT_MS = 15_000;
-
-let dbPool: mysql.Pool | null = null;
-
-function getDbPool(): mysql.Pool | null {
-  const host = process.env.DATABASE_HOST;
-  const user = process.env.DATABASE_USER;
-  const password = process.env.DATABASE_PASSWORD;
-  const database = process.env.DATABASE_NAME;
-  if (!host || !user || !database) return null;
-
-  if (!dbPool) {
-    dbPool = mysql.createPool({
-      host,
-      port: Number(process.env.DATABASE_PORT || 3306),
-      user,
-      password,
-      database,
-      waitForConnections: true,
-      connectionLimit: 5,
-      ssl:
-        process.env.DATABASE_SSL === 'true'
-          ? { rejectUnauthorized: false }
-          : undefined,
-    });
-  }
-  return dbPool;
-}
+const DEFAULT_PUBLIC_ORIGIN =
+  'https://abmato-web-838665130277.us-east1.run.app';
 
 interface InitializePaymentRequest {
   gateway?: PaymentGateway;
@@ -75,24 +50,87 @@ function getFlutterwaveSecretKey(): string | null {
   return unquoted;
 }
 
+function isDisallowedHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  if (h === '0.0.0.0' || h === '::' || h === '[::]') return true;
+  if (process.env.NODE_ENV === 'production') {
+    return h === 'localhost' || h === '127.0.0.1';
+  }
+  return false;
+}
+
+function resolvePublicOrigin(request: NextRequest): string {
+  const envCandidates = [
+    process.env.NEXT_PUBLIC_APP_URL,
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_SITE_URL,
+  ];
+
+  for (const raw of envCandidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(
+        trimmed.startsWith('http') ? trimmed : `https://${trimmed}`
+      );
+      if (!isDisallowedHost(parsed.hostname)) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed env URL
+    }
+  }
+
+  const forwardedHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+  const forwardedProto =
+    request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() || 'https';
+  if (forwardedHost) {
+    try {
+      const parsed = new URL(`${forwardedProto}://${forwardedHost}`);
+      if (!isDisallowedHost(parsed.hostname)) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed forwarded host
+    }
+  }
+
+  try {
+    const nextOrigin = new URL(request.nextUrl.origin);
+    if (!isDisallowedHost(nextOrigin.hostname)) {
+      return nextOrigin.origin;
+    }
+  } catch {
+    // Ignore
+  }
+
+  return DEFAULT_PUBLIC_ORIGIN;
+}
+
 function getSafeRedirectUrl(
   request: NextRequest,
   candidate?: string
 ): string {
-  const fallback = `${request.nextUrl.origin}/?payment=flutterwave`;
+  const publicOrigin = resolvePublicOrigin(request);
+  const fallback = `${publicOrigin}/?payment=flutterwave`;
   if (!candidate) return fallback;
 
   try {
     const parsed = new URL(candidate.trim());
-    const allowedOrigin = new URL(request.nextUrl.origin);
-    const isSameOrigin = parsed.origin === allowedOrigin.origin;
+    if (isDisallowedHost(parsed.hostname)) {
+      return fallback;
+    }
     const isAllowedScheme =
       parsed.protocol === 'https:' ||
       (process.env.NODE_ENV !== 'production' &&
         parsed.protocol === 'http:' &&
         (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'));
 
-    return isSameOrigin && isAllowedScheme ? parsed.toString() : fallback;
+    if (!isAllowedScheme) return fallback;
+
+    const clean = new URL(`${publicOrigin}/`);
+    clean.search = parsed.search || '?payment=flutterwave';
+    return clean.toString();
   } catch {
     return fallback;
   }
@@ -110,7 +148,7 @@ async function bindPaymentReferenceToBooking(params: {
   amountNGN: number;
   chargedAmount: number;
 }): Promise<void> {
-  const pool = getDbPool();
+  const pool = getMySqlPool();
   if (!pool) return;
 
   const conn = await pool.getConnection();
@@ -146,7 +184,10 @@ async function bindPaymentReferenceToBooking(params: {
     } catch {
       // Ignore rollback error
     }
-    console.error('[payments/initialize] bindPaymentReferenceToBooking failed:', err);
+    console.error(
+      '[payments/initialize] bindPaymentReferenceToBooking failed:',
+      err
+    );
   } finally {
     conn.release();
   }
@@ -179,10 +220,11 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const bookingReference = body.bookingReference?.trim().toUpperCase().slice(0, 64) ?? '';
+  const bookingReference =
+    body.bookingReference?.trim().toUpperCase().slice(0, 64) ?? '';
   let bookingHold: BookingHoldRow | null = null;
 
-  const pool = getDbPool();
+  const pool = getMySqlPool();
   if (bookingReference && pool) {
     try {
       const [rows] = await pool.query<BookingHoldRow[]>(

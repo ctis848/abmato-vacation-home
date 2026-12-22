@@ -20,6 +20,8 @@ export type PickupRideOption =
   | 'ANY_LOCATION_PICKUP';
 
 const DEFAULT_GATEWAY: PaymentGateway = 'Flutterwave';
+const DEFAULT_PUBLIC_ORIGIN =
+  'https://abmato-web-838665130277.us-east1.run.app';
 const PENDING_CHECKOUT_STORAGE_KEY = 'abmato_pending_checkout';
 const CONFIRMED_BOOKINGS_STORAGE_KEY = 'abmato_confirmed_bookings';
 
@@ -58,6 +60,7 @@ interface ModalDragOffset {
 
 interface PendingCheckoutPayload {
   unitId: string;
+  bookingReference?: string;
   checkIn: string;
   checkOut: string;
   guests: number;
@@ -81,6 +84,34 @@ const GATEWAYS: Array<{
       'Auto-selected • NGN & Global Cards, Bank Transfer, USSD & Mobile Money',
   },
 ];
+
+function getSafePublicOrigin(): string {
+  const envOrigin = process.env.NEXT_PUBLIC_APP_URL?.trim();
+  if (envOrigin) {
+    try {
+      const parsed = new URL(
+        envOrigin.startsWith('http') ? envOrigin : `https://${envOrigin}`
+      );
+      const host = parsed.hostname.toLowerCase();
+      if (host !== '0.0.0.0' && host !== 'localhost' && host !== '127.0.0.1') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed env origin
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname.toLowerCase();
+    const isLocal = host === 'localhost' || host === '127.0.0.1';
+    const isInvalid = host === '0.0.0.0' || host === '::' || host === '[::]';
+    if (!isInvalid && (!isLocal || window.location.protocol === 'http:')) {
+      return window.location.origin;
+    }
+  }
+
+  return DEFAULT_PUBLIC_ORIGIN;
+}
 
 function persistConfirmedBookingToSession(record: BookingRecord) {
   if (typeof window === 'undefined') return;
@@ -207,6 +238,7 @@ export default function BookingModal({
           body: JSON.stringify({
             gateway: DEFAULT_GATEWAY,
             paymentReference: resolvedRef,
+            bookingReference: activePending.bookingReference,
             transactionId: txIdParam || undefined,
             amountNGN: activePending.quote.totalAmountNGN,
             guestName: activePending.guest.fullName,
@@ -228,10 +260,16 @@ export default function BookingModal({
           return;
         }
 
-        let finalRecord: BookingRecord = {
-          bookingReference: `ABM-2026-${Math.floor(
+        const resolvedBookingRef =
+          (typeof verifyData?.settlement?.bookingReference === 'string' &&
+            verifyData.settlement.bookingReference) ||
+          activePending.bookingReference ||
+          `ABM-2026-${Math.floor(
             100000 + (Number(activePending.quote.totalAmountNGN) % 899999)
-          )}`,
+          )}`;
+
+        let finalRecord: BookingRecord = {
+          bookingReference: resolvedBookingRef,
           unit,
           guest: activePending.guest,
           quote: activePending.quote,
@@ -242,24 +280,35 @@ export default function BookingModal({
         };
 
         try {
-          const bookingRes = await fetch('/api/bookings', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              unitId: unit.id,
-              checkIn: activePending.checkIn,
-              checkOut: activePending.checkOut,
-              guests: activePending.guests,
-              guest: activePending.guest,
-              gateway: DEFAULT_GATEWAY,
-              paymentReference: resolvedRef,
-              currency: activePending.currency,
-              bookingSource: 'INITIAL_BOOKING',
-            }),
-          });
-          const bookingData = await bookingRes.json().catch(() => null);
-          if (bookingRes.ok && bookingData?.booking) {
-            finalRecord = bookingData.booking as BookingRecord;
+          const lookupRes = await fetch(
+            `/api/bookings/${encodeURIComponent(resolvedBookingRef)}`,
+            { cache: 'no-store' }
+          );
+          if (lookupRes.ok) {
+            const lookupData = await lookupRes.json().catch(() => null);
+            if (lookupData?.booking) {
+              finalRecord = lookupData.booking as BookingRecord;
+            }
+          } else if (!activePending.bookingReference) {
+            const bookingRes = await fetch('/api/bookings', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                unitId: unit.id,
+                checkIn: activePending.checkIn,
+                checkOut: activePending.checkOut,
+                guests: activePending.guests,
+                guest: activePending.guest,
+                gateway: DEFAULT_GATEWAY,
+                paymentReference: resolvedRef,
+                currency: activePending.currency,
+                bookingSource: 'INITIAL_BOOKING',
+              }),
+            });
+            const bookingData = await bookingRes.json().catch(() => null);
+            if (bookingRes.ok && bookingData?.booking) {
+              finalRecord = bookingData.booking as BookingRecord;
+            }
           }
         } catch {
           // Keep verified local confirmation record fallback
@@ -427,10 +476,31 @@ export default function BookingModal({
         specialRequests: composedRequests,
       };
 
-      const redirectUrl =
-        typeof window !== 'undefined'
-          ? `${window.location.origin}/?payment=flutterwave`
-          : undefined;
+      const redirectUrl = `${getSafePublicOrigin()}/?payment=flutterwave`;
+
+      let holdBookingReference: string | undefined;
+      try {
+        const holdRes = await fetch('/api/bookings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            unitId: unit.id,
+            checkIn,
+            checkOut,
+            guests,
+            guest: guestInfo,
+            gateway: selectedGateway,
+            currency,
+            bookingSource: 'INITIAL_BOOKING',
+          }),
+        });
+        const holdData = await holdRes.json().catch(() => null);
+        if (holdRes.ok && holdData?.booking?.bookingReference) {
+          holdBookingReference = String(holdData.booking.bookingReference);
+        }
+      } catch {
+        // Proceed to initialize checkout if hold creation is unavailable
+      }
 
       const initRes = await fetch('/api/payments/initialize', {
         method: 'POST',
@@ -441,6 +511,7 @@ export default function BookingModal({
           currency,
           customerEmail: cleanEmail,
           customerName: cleanName,
+          bookingReference: holdBookingReference,
           redirectUrl,
         }),
       });
@@ -475,6 +546,7 @@ export default function BookingModal({
 
       const pendingPayload: PendingCheckoutPayload = {
         unitId: unit.id,
+        bookingReference: holdBookingReference,
         checkIn,
         checkOut,
         guests,
