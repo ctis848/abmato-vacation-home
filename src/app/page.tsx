@@ -55,10 +55,28 @@ const SINGLE_ROOM_CODES = new Set(['ABM-OGB-03', 'ABM-OGB-07', 'ABM-OGB-08']);
 
 interface PendingCheckoutMeta {
   unitId?: string;
+  bookingReference?: string;
+  paymentReference?: string;
   checkIn?: string;
   checkOut?: string;
   guests?: number;
   currency?: CurrencyCode;
+  guest?: {
+    fullName?: string;
+    email?: string;
+  };
+  quote?: {
+    totalAmountNGN?: number;
+  };
+}
+
+interface CallbackBannerState {
+  tone: 'info' | 'success' | 'warning';
+  title: string;
+  detail: string;
+  txRef?: string;
+  transactionId?: string;
+  bookingReference?: string;
 }
 
 function offsetDateIso(daysFromNow: number): string {
@@ -251,7 +269,6 @@ export default function HomePage() {
     useState<CategoryFilter>('All');
   const [checkIn, setCheckIn] = useState<string>('');
   const [checkOut, setCheckOut] = useState<string>('');
-  // Default to 1 guest so Single Rooms (ABM-OGB-03/07/08) display on initial load
   const [guests, setGuests] = useState<number>(1);
   const [ignoreGuestCap, setIgnoreGuestCap] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -262,6 +279,14 @@ export default function HomePage() {
   );
   const [checkInActionRef, setCheckInActionRef] = useState<string | null>(null);
   const [checkInNotice, setCheckInNotice] = useState<string | null>(null);
+  const [callbackBanner, setCallbackBanner] =
+    useState<CallbackBannerState | null>(null);
+  const [isVerifyingCallback, setIsVerifyingCallback] =
+    useState<boolean>(false);
+
+  const [lookupQuery, setLookupQuery] = useState<string>('');
+  const [lookupLoading, setLookupLoading] = useState<boolean>(false);
+  const [lookupMessage, setLookupMessage] = useState<string | null>(null);
 
   const [menuItems, setMenuItems] = useState<MenuChartItem[]>(() =>
     ABMATO_SERVICE_MENU.map((item) => ({
@@ -289,7 +314,7 @@ export default function HomePage() {
     useState<HospitalityServiceRequest | null>(null);
   const [serviceError, setServiceError] = useState<string | null>(null);
   const lastAutoFilledRefKey = useRef<string>('');
-  const callbackReopenHandledRef = useRef<boolean>(false);
+  const callbackHandledRef = useRef<boolean>(false);
 
   const [detailUnit, setDetailUnit] = useState<PropertyUnit | null>(null);
   const [bookingUnit, setBookingUnit] = useState<PropertyUnit | null>(null);
@@ -353,7 +378,7 @@ export default function HomePage() {
         const merged = mergeBookingsByReference(serverBookings, sessionBookings);
         setBookings(merged);
         writeSessionConfirmedBookings(merged);
-        return;
+        return merged;
       }
     } catch {
       // Ignore network error on background refresh
@@ -361,6 +386,7 @@ export default function HomePage() {
     if (sessionBookings.length > 0) {
       setBookings((prev) => mergeBookingsByReference(prev, sessionBookings));
     }
+    return sessionBookings;
   }, []);
 
   useEffect(() => {
@@ -375,8 +401,135 @@ export default function HomePage() {
     };
   }, [refreshBookings]);
 
+  const runServerVerification = useCallback(
+    async (params: {
+      txRef?: string;
+      transactionId?: string;
+      bookingReference?: string;
+      amountNGN?: number;
+      guestName?: string;
+      guestEmail?: string;
+      location?: string;
+    }) => {
+      const paymentReference =
+        params.txRef?.trim() || params.bookingReference?.trim() || '';
+      if (!paymentReference && !params.transactionId?.trim()) return;
+
+      setIsVerifyingCallback(true);
+      setCallbackBanner({
+        tone: 'info',
+        title: 'Verifying Flutterwave Payment…',
+        detail: `Confirming reference ${paymentReference || params.transactionId} with the server ledger.`,
+        txRef: params.txRef,
+        transactionId: params.transactionId,
+        bookingReference: params.bookingReference,
+      });
+
+      try {
+        const verifyRes = await fetch('/api/payments/verify', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            gateway: 'Flutterwave',
+            paymentReference: paymentReference || params.transactionId,
+            transactionId: params.transactionId || undefined,
+            bookingReference: params.bookingReference || undefined,
+            amountNGN: params.amountNGN,
+            guestName: params.guestName,
+            guestEmail: params.guestEmail,
+            location: params.location,
+            source: 'VERIFY_CALLBACK',
+          }),
+        });
+
+        const verifyData = await verifyRes.json().catch(() => null);
+        const settledRef: string | undefined =
+          verifyData?.settlement?.bookingReference || params.bookingReference;
+
+        const merged = await refreshBookings();
+
+        if (settledRef) {
+          try {
+            const lookupRes = await fetch(
+              `/api/bookings/${encodeURIComponent(settledRef)}`,
+              { cache: 'no-store' }
+            );
+            if (lookupRes.ok) {
+              const lookupData = await lookupRes.json().catch(() => null);
+              if (lookupData?.booking) {
+                const record = lookupData.booking as BookingRecord;
+                setBookings((prev) => {
+                  const next = mergeBookingsByReference([record], prev);
+                  writeSessionConfirmedBookings(next);
+                  return next;
+                });
+              }
+            }
+          } catch {
+            // Keep merged list
+          }
+        }
+
+        const matched =
+          merged.find(
+            (b) =>
+              (settledRef &&
+                b.bookingReference.toUpperCase() === settledRef.toUpperCase()) ||
+              (params.txRef &&
+                b.paymentReference.toLowerCase() === params.txRef.toLowerCase())
+          ) ?? null;
+
+        if (verifyRes.ok && verifyData?.verified) {
+          setCallbackBanner({
+            tone: 'success',
+            title: matched
+              ? `Reservation Confirmed (${matched.bookingReference})`
+              : 'Payment Verified & Settled',
+            detail: matched
+              ? `${matched.unit.name} is ${matched.status}. Open My Bookings to view receipts or check in online.`
+              : 'Payment was verified by Flutterwave. Use Lookup by Reference or Email in My Bookings if your hold is still reconciling.',
+            txRef: params.txRef,
+            transactionId: params.transactionId,
+            bookingReference: matched?.bookingReference ?? settledRef,
+          });
+          if (matched?.guest.email) {
+            setLookupQuery(matched.guest.email);
+          }
+          setBookingsModalOpen(true);
+        } else {
+          setCallbackBanner({
+            tone: 'warning',
+            title: 'Payment Received — Reconciling Booking',
+            detail:
+              verifyData?.error ||
+              'Could not immediately match the booking in My Bookings. Click Check Status or search by your booking reference / email.',
+            txRef: params.txRef,
+            transactionId: params.transactionId,
+            bookingReference: settledRef,
+          });
+          setBookingsModalOpen(true);
+        }
+      } catch {
+        setCallbackBanner({
+          tone: 'warning',
+          title: 'Verification Delayed',
+          detail:
+            'Network error while confirming payment. Use Check Status to retry against the server.',
+          txRef: params.txRef,
+          transactionId: params.transactionId,
+          bookingReference: params.bookingReference,
+        });
+      } finally {
+        setIsVerifyingCallback(false);
+      }
+    },
+    [refreshBookings]
+  );
+
+  // Cloudbeds-style return handler: verify server-side, clean URL, hydrate from DB
   useEffect(() => {
-    if (typeof window === 'undefined' || callbackReopenHandledRef.current) {
+    if (typeof window === 'undefined' || callbackHandledRef.current) {
       return;
     }
 
@@ -384,41 +537,125 @@ export default function HomePage() {
     const paymentFlag = params.get('payment');
     const txRefParam = params.get('tx_ref')?.trim() ?? '';
     const txIdParam = params.get('transaction_id')?.trim() ?? '';
+    const statusParam = params.get('status')?.trim().toLowerCase() ?? '';
 
     if (paymentFlag !== 'flutterwave' && !txRefParam && !txIdParam) {
       return;
     }
 
+    callbackHandledRef.current = true;
+
+    let pending: PendingCheckoutMeta | null = null;
     const rawPending = window.sessionStorage.getItem(
       PENDING_CHECKOUT_STORAGE_KEY
     );
-    if (!rawPending) return;
+    if (rawPending) {
+      try {
+        pending = JSON.parse(rawPending) as PendingCheckoutMeta;
+      } catch {
+        window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      }
+    }
 
-    let pending: PendingCheckoutMeta | null = null;
-    try {
-      pending = JSON.parse(rawPending) as PendingCheckoutMeta;
-    } catch {
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('payment');
+    cleanUrl.searchParams.delete('status');
+    cleanUrl.searchParams.delete('tx_ref');
+    cleanUrl.searchParams.delete('transaction_id');
+    window.history.replaceState({}, '', cleanUrl.toString());
+
+    if (statusParam === 'cancelled' || statusParam === 'failed') {
       window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      queueMicrotask(() => {
+        setCallbackBanner({
+          tone: 'warning',
+          title: 'Payment Not Completed',
+          detail:
+            'Flutterwave reported that the payment was cancelled or failed. No reservation was locked.',
+          txRef: txRefParam || undefined,
+          transactionId: txIdParam || undefined,
+        });
+      });
       return;
     }
 
-    if (!pending?.unitId) return;
-    const matchedUnit = catalog.find((u) => u.id === pending.unitId);
-    if (!matchedUnit) return;
-
-    callbackReopenHandledRef.current = true;
-    const nextPending = pending;
+    const matchedUnit = pending?.unitId
+      ? catalog.find((u) => u.id === pending?.unitId)
+      : undefined;
 
     queueMicrotask(() => {
-      if (nextPending.checkIn) setCheckIn(nextPending.checkIn);
-      if (nextPending.checkOut) setCheckOut(nextPending.checkOut);
-      if (typeof nextPending.guests === 'number' && nextPending.guests > 0) {
-        setGuests(nextPending.guests);
+      if (pending?.checkIn) setCheckIn(pending.checkIn);
+      if (pending?.checkOut) setCheckOut(pending.checkOut);
+      if (typeof pending?.guests === 'number' && pending.guests > 0) {
+        setGuests(pending.guests);
       }
-      if (nextPending.currency) setCurrency(nextPending.currency);
-      setBookingUnit(matchedUnit);
+      if (pending?.currency) setCurrency(pending.currency);
+      if (pending?.guest?.email) setLookupQuery(pending.guest.email);
+
+      void runServerVerification({
+        txRef: txRefParam || pending?.paymentReference,
+        transactionId: txIdParam || undefined,
+        bookingReference: pending?.bookingReference,
+        amountNGN: pending?.quote?.totalAmountNGN,
+        guestName: pending?.guest?.fullName,
+        guestEmail: pending?.guest?.email,
+        location: matchedUnit?.location,
+      });
     });
-  }, [catalog]);
+  }, [catalog, runServerVerification]);
+
+  const handleLookupBookings = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const query = lookupQuery.trim();
+    setLookupMessage(null);
+    if (!query) {
+      setLookupLoading(true);
+      await refreshBookings();
+      setLookupLoading(false);
+      return;
+    }
+
+    setLookupLoading(true);
+    try {
+      const isEmail = query.includes('@');
+      const endpoint = isEmail
+        ? `/api/bookings?email=${encodeURIComponent(query)}`
+        : `/api/bookings?reference=${encodeURIComponent(query)}`;
+
+      const res = await fetch(endpoint, { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+
+      if (res.ok && data?.booking) {
+        const record = data.booking as BookingRecord;
+        setBookings((prev) => {
+          const next = mergeBookingsByReference([record], prev);
+          writeSessionConfirmedBookings(next);
+          return next;
+        });
+        setLookupMessage(`Found reservation ${record.bookingReference}.`);
+      } else if (res.ok && Array.isArray(data?.bookings)) {
+        const records = data.bookings as BookingRecord[];
+        setBookings((prev) => {
+          const next = mergeBookingsByReference(records, prev);
+          writeSessionConfirmedBookings(next);
+          return next;
+        });
+        setLookupMessage(
+          records.length > 0
+            ? `Found ${records.length} reservation(s) for ${query}.`
+            : `No reservations found for ${query}.`
+        );
+      } else {
+        setLookupMessage(
+          data?.error || `No reservation found matching "${query}".`
+        );
+      }
+    } catch {
+      setLookupMessage('Unable to look up reservation right now.');
+    } finally {
+      setLookupLoading(false);
+    }
+  };
 
   const matchedGuestBooking = useMemo<BookingRecord | null>(() => {
     const rawQuery = referenceRoomNumber.trim();
@@ -731,10 +968,55 @@ export default function HomePage() {
         bookingCount={bookings.length}
         onOpenBookingsModal={() => {
           setCheckInNotice(null);
+          setLookupMessage(null);
           void refreshBookings();
           setBookingsModalOpen(true);
         }}
       />
+
+      {callbackBanner && (
+        <div
+          className={`border-b px-4 py-3 text-sm ${
+            callbackBanner.tone === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+              : callbackBanner.tone === 'warning'
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
+              : 'bg-sky-50 border-sky-200 text-sky-950'
+          }`}
+        >
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="font-bold">{callbackBanner.title}</p>
+              <p className="text-xs opacity-90">{callbackBanner.detail}</p>
+            </div>
+            <div className="flex items-center gap-2">
+              {(callbackBanner.txRef || callbackBanner.transactionId) && (
+                <button
+                  type="button"
+                  disabled={isVerifyingCallback}
+                  onClick={() =>
+                    void runServerVerification({
+                      txRef: callbackBanner.txRef,
+                      transactionId: callbackBanner.transactionId,
+                      bookingReference: callbackBanner.bookingReference,
+                    })
+                  }
+                  className="bg-[#19191a] text-white text-xs font-semibold px-3 py-1.5 rounded cursor-pointer disabled:opacity-60"
+                >
+                  {isVerifyingCallback ? 'Checking…' : 'Check Status'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setCallbackBanner(null)}
+                className="text-xs font-semibold underline cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <section className="relative bg-[#19191a] text-white overflow-hidden">
         <div
@@ -767,6 +1049,7 @@ export default function HomePage() {
                 type="button"
                 onClick={() => {
                   setCheckInNotice(null);
+                  setLookupMessage(null);
                   void refreshBookings();
                   setBookingsModalOpen(true);
                 }}
@@ -1465,6 +1748,32 @@ export default function HomePage() {
             </div>
 
             <div className="p-6 space-y-4">
+              <form
+                onSubmit={(e) => void handleLookupBookings(e)}
+                className="flex flex-wrap gap-2"
+              >
+                <input
+                  type="text"
+                  value={lookupQuery}
+                  onChange={(e) => setLookupQuery(e.target.value)}
+                  placeholder="Lookup by Booking Ref (ABM-...) or Guest Email"
+                  className="flex-1 min-w-[220px] border border-stone-300 rounded px-3 py-2 text-sm"
+                />
+                <button
+                  type="submit"
+                  disabled={lookupLoading}
+                  className="bg-[#19191a] hover:bg-stone-800 disabled:opacity-60 text-white text-xs font-semibold uppercase tracking-wider px-4 py-2 rounded cursor-pointer"
+                >
+                  {lookupLoading ? 'Searching…' : 'Lookup'}
+                </button>
+              </form>
+
+              {lookupMessage && (
+                <p className="text-xs text-stone-600 bg-stone-100 rounded px-3 py-2">
+                  {lookupMessage}
+                </p>
+              )}
+
               {checkInNotice && (
                 <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg p-3 text-xs font-semibold">
                   {checkInNotice}
@@ -1473,8 +1782,8 @@ export default function HomePage() {
 
               {bookings.length === 0 ? (
                 <p className="text-sm text-stone-500 text-center py-8">
-                  No reservations yet. Select any room and click &ldquo;Book
-                  Now&rdquo; to create one.
+                  No reservations yet. Search by your booking reference or
+                  email above, or select any room to book.
                 </p>
               ) : (
                 bookings.map((b) => {
