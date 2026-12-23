@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import type { RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import { LocationName, StaffRole, StaffUser } from '@/types/booking';
-import { createMySqlConnection } from '@/lib/db';
+import { getMySqlPool } from '@/lib/db';
 import { hasPermission } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
 
@@ -86,7 +86,6 @@ function verifyPassword(password: string, storedHash: string): boolean {
     return crypto.timingSafeEqual(derived, expected);
   }
 
-  // Legacy SHA-256 compatibility for pre-existing rows
   const candidateHex = legacySha256(clean);
   const candidate = Buffer.from(candidateHex, 'hex');
   const expected = Buffer.from(storedHash, 'hex');
@@ -106,7 +105,7 @@ function toPublicStaffUser(user: StoredStaffUser): StaffUser {
   };
 }
 
-const staffStore: StoredStaffUser[] = [
+const seedStaffUsers: StoredStaffUser[] = [
   {
     id: 'STF-SUPER-001',
     fullName: 'Abmato Super Admin',
@@ -131,17 +130,7 @@ const staffStore: StoredStaffUser[] = [
 
 function invalidateStaffCache(): void {
   cachedStaffExpiresAt = 0;
-}
-
-function upsertInMemoryStaffUser(user: StoredStaffUser): void {
-  const idx = staffStore.findIndex(
-    (u) => u.id === user.id || u.email.toLowerCase() === user.email.toLowerCase()
-  );
-  if (idx >= 0) {
-    staffStore[idx] = user;
-  } else {
-    staffStore.unshift(user);
-  }
+  cachedStaffUsers = null;
 }
 
 function verifySignedSessionToken(token: string): SessionPayload | null {
@@ -200,96 +189,83 @@ function resolveActor(
   };
 }
 
-async function tryPersistStaffUserToMySql(user: StoredStaffUser): Promise<boolean> {
-  try {
-    const conn = await createMySqlConnection();
-    if (!conn) return false;
+async function persistStaffUserToMySql(user: StoredStaffUser): Promise<boolean> {
+  const pool = getMySqlPool();
+  if (!pool) return false;
 
-    try {
-      await conn.execute(
-        `INSERT INTO staff_users (
-          id, full_name, email, password_hash, role, location, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE
-          full_name = VALUES(full_name),
-          email = VALUES(email),
-          password_hash = VALUES(password_hash),
-          role = VALUES(role),
-          location = VALUES(location),
-          is_active = VALUES(is_active)`,
-        [
-          user.id,
-          user.fullName,
-          user.email,
-          user.passwordHash,
-          user.role,
-          user.location,
-          user.isActive ? 1 : 0,
-        ]
-      );
-      invalidateStaffCache();
-      return true;
-    } finally {
-      await conn.end();
-    }
+  try {
+    await pool.execute(
+      `INSERT INTO staff_users (
+        id, full_name, email, password_hash, role, location, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        full_name = VALUES(full_name),
+        email = VALUES(email),
+        password_hash = VALUES(password_hash),
+        role = VALUES(role),
+        location = VALUES(location),
+        is_active = VALUES(is_active)`,
+      [
+        user.id,
+        user.fullName,
+        user.email,
+        user.passwordHash,
+        user.role,
+        user.location,
+        user.isActive ? 1 : 0,
+      ]
+    );
+    invalidateStaffCache();
+    return true;
   } catch (err) {
-    console.error('[staff] tryPersistStaffUserToMySql failed:', err);
+    console.error('[staff] persistStaffUserToMySql failed:', err);
     return false;
   }
 }
 
-async function tryDeleteStaffUserFromMySql(id: string): Promise<boolean> {
-  try {
-    const conn = await createMySqlConnection();
-    if (!conn) return false;
+async function deleteStaffUserFromMySql(id: string): Promise<number> {
+  const pool = getMySqlPool();
+  if (!pool) return -1;
 
-    try {
-      const [result] = await conn.execute(`DELETE FROM staff_users WHERE id = ?`, [id]);
-      invalidateStaffCache();
-      const affected = (result as { affectedRows?: number })?.affectedRows ?? 0;
-      return affected > 0;
-    } finally {
-      await conn.end();
-    }
+  try {
+    const [result] = await pool.execute(`DELETE FROM staff_users WHERE id = ?`, [id]);
+    invalidateStaffCache();
+    return (result as { affectedRows?: number })?.affectedRows ?? 0;
   } catch (err) {
-    console.error('[staff] tryDeleteStaffUserFromMySql failed:', err);
-    return false;
+    console.error('[staff] deleteStaffUserFromMySql failed:', err);
+    return -1;
   }
 }
 
 async function queryStaffUsersFromMySql(): Promise<StoredStaffUser[] | null> {
-  const conn = await createMySqlConnection();
-  if (!conn) return null;
+  const pool = getMySqlPool();
+  if (!pool) return null;
 
-  try {
-    const [rows] = await conn.execute<StaffUserRow[]>(
-      `SELECT id, full_name, email, password_hash, role, location, is_active, created_at
-       FROM staff_users
-       ORDER BY created_at DESC`
-    );
-    if (!Array.isArray(rows) || rows.length === 0) {
-      return null;
-    }
-
-    return rows.map((row) => ({
-      id: String(row.id),
-      fullName: String(row.full_name),
-      email: String(row.email).trim().toLowerCase(),
-      passwordHash: String(row.password_hash ?? ''),
-      role: String(row.role) as StaffRole,
-      location: String(row.location) as LocationName | 'ALL',
-      isActive: Boolean(row.is_active),
-      createdAt:
-        row.created_at instanceof Date
-          ? row.created_at.toISOString()
-          : String(row.created_at),
-    }));
-  } finally {
-    await conn.end();
+  const [rows] = await pool.query<StaffUserRow[]>(
+    `SELECT id, full_name, email, password_hash, role, location, is_active, created_at
+     FROM staff_users
+     ORDER BY created_at DESC`
+  );
+  if (!Array.isArray(rows)) {
+    return null;
   }
+
+  return rows.map((row) => ({
+    id: String(row.id),
+    fullName: String(row.full_name),
+    email: String(row.email).trim().toLowerCase(),
+    passwordHash: String(row.password_hash ?? ''),
+    role: String(row.role) as StaffRole,
+    location: String(row.location) as LocationName | 'ALL',
+    isActive: Boolean(row.is_active),
+    createdAt:
+      row.created_at instanceof Date
+        ? row.created_at.toISOString()
+        : String(row.created_at),
+  }));
 }
 
-async function tryLoadStaffUsersFromMySql(
+async function loadStaffUsersFromMySql(
   forceRefresh = false,
   budgetMs = MYSQL_READ_BUDGET_MS
 ): Promise<StoredStaffUser[] | null> {
@@ -298,24 +274,22 @@ async function tryLoadStaffUsersFromMySql(
     return cachedStaffUsers;
   }
 
+  if (forceRefresh) {
+    invalidateStaffCache();
+  }
+
   if (!inFlightStaffLoad) {
     inFlightStaffLoad = queryStaffUsersFromMySql()
       .then((mapped) => {
-        const expiresAt = Date.now() + STAFF_CACHE_TTL_MS;
-        if (mapped && mapped.length > 0) {
+        if (mapped) {
           cachedStaffUsers = mapped;
-          cachedStaffExpiresAt = expiresAt;
-          for (const user of mapped) {
-            upsertInMemoryStaffUser(user);
-          }
+          cachedStaffExpiresAt = Date.now() + STAFF_CACHE_TTL_MS;
           return mapped;
         }
-        cachedStaffUsers = null;
-        cachedStaffExpiresAt = expiresAt;
         return null;
       })
       .catch((err) => {
-        console.error('[staff] tryLoadStaffUsersFromMySql failed:', err);
+        console.error('[staff] loadStaffUsersFromMySql failed:', err);
         return cachedStaffUsers;
       })
       .finally(() => {
@@ -341,8 +315,8 @@ export async function authenticateStaffCredentials(
   password: string
 ): Promise<StaffUser | null> {
   const cleanEmail = email.trim().toLowerCase();
+  const dbUsers = await loadStaffUsersFromMySql();
 
-  const dbUsers = await tryLoadStaffUsersFromMySql();
   if (dbUsers && dbUsers.length > 0) {
     const dbMatch = dbUsers.find(
       (u) => u.email.toLowerCase() === cleanEmail && u.isActive
@@ -350,37 +324,28 @@ export async function authenticateStaffCredentials(
     if (dbMatch && verifyPassword(password, dbMatch.passwordHash)) {
       return toPublicStaffUser(dbMatch);
     }
-  }
-
-  const memMatch = staffStore.find(
-    (u) => u.email.toLowerCase() === cleanEmail && u.isActive
-  );
-  if (!memMatch || !verifyPassword(password, memMatch.passwordHash)) {
     return null;
   }
-  return toPublicStaffUser(memMatch);
+
+  const seedMatch = seedStaffUsers.find(
+    (u) => u.email.toLowerCase() === cleanEmail && u.isActive
+  );
+  if (!seedMatch || !verifyPassword(password, seedMatch.passwordHash)) {
+    return null;
+  }
+  return toPublicStaffUser(seedMatch);
 }
 
 export async function GET() {
-  const dbUsers = await tryLoadStaffUsersFromMySql();
-
-  const usersByKey = new Map<string, StoredStaffUser>();
-  for (const memUser of staffStore) {
-    usersByKey.set(memUser.email.toLowerCase(), memUser);
-  }
-  if (dbUsers && dbUsers.length > 0) {
-    for (const dbUser of dbUsers) {
-      usersByKey.set(dbUser.email.toLowerCase(), dbUser);
-    }
-  }
-
-  const safeUsers: StaffUser[] = Array.from(usersByKey.values()).map(toPublicStaffUser);
+  const dbUsers = await loadStaffUsersFromMySql();
+  const sourceUsers = dbUsers && dbUsers.length > 0 ? dbUsers : seedStaffUsers;
+  const safeUsers: StaffUser[] = sourceUsers.map(toPublicStaffUser);
 
   return NextResponse.json(
     {
       count: safeUsers.length,
       users: safeUsers,
-      source: dbUsers && dbUsers.length > 0 ? 'mysql' : 'memory_fallback',
+      source: dbUsers && dbUsers.length > 0 ? 'mysql' : 'seed_fallback',
     },
     { status: 200 }
   );
@@ -440,10 +405,15 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const dbUsers = await tryLoadStaffUsersFromMySql();
-    const existsInDb = dbUsers?.some((u) => u.email.toLowerCase() === email);
-    const existsInMemory = staffStore.some((u) => u.email.toLowerCase() === email);
-    if (existsInDb || existsInMemory) {
+    const dbUsers = await loadStaffUsersFromMySql(true);
+    if (!dbUsers) {
+      return NextResponse.json(
+        { error: 'Database unavailable: cannot create persistent staff user.' },
+        { status: 503 }
+      );
+    }
+
+    if (dbUsers.some((u) => u.email.toLowerCase() === email)) {
       return NextResponse.json(
         { error: 'A staff account with that email already exists.' },
         { status: 409 }
@@ -461,8 +431,13 @@ export async function POST(request: NextRequest) {
       passwordHash: hashPassword(password),
     };
 
-    const persistedToDatabase = await tryPersistStaffUserToMySql(newUser);
-    upsertInMemoryStaffUser(newUser);
+    const persisted = await persistStaffUserToMySql(newUser);
+    if (!persisted) {
+      return NextResponse.json(
+        { error: 'Failed to persist staff user to database.' },
+        { status: 503 }
+      );
+    }
 
     recordAuditLog({
       actorEmail,
@@ -476,7 +451,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         message: 'Staff user created.',
-        persistedToDatabase,
+        persistedToDatabase: true,
         user: toPublicStaffUser(newUser),
       },
       { status: 201 }
@@ -519,9 +494,15 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: 'Staff ID or email is required.' }, { status: 400 });
     }
 
-    await tryLoadStaffUsersFromMySql();
+    const dbUsers = await loadStaffUsersFromMySql(true);
+    if (!dbUsers) {
+      return NextResponse.json(
+        { error: 'Database unavailable: cannot update staff user.' },
+        { status: 503 }
+      );
+    }
 
-    const index = staffStore.findIndex(
+    const index = dbUsers.findIndex(
       (u) =>
         (targetId && u.id === targetId) ||
         (targetEmail && u.email.toLowerCase() === targetEmail)
@@ -530,12 +511,12 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: 'Staff account not found.' }, { status: 404 });
     }
 
-    const current = staffStore[index];
+    const current = dbUsers[index];
     const nextEmail = body.email
       ? body.email.trim().toLowerCase()
       : current.email.trim().toLowerCase();
 
-    const emailTaken = staffStore.some(
+    const emailTaken = dbUsers.some(
       (u, idx) => idx !== index && u.email.toLowerCase() === nextEmail
     );
     if (emailTaken) {
@@ -578,8 +559,13 @@ export async function PATCH(request: NextRequest) {
       passwordHash: nextPasswordHash,
     };
 
-    staffStore[index] = updatedUser;
-    const persistedToDatabase = await tryPersistStaffUserToMySql(updatedUser);
+    const persisted = await persistStaffUserToMySql(updatedUser);
+    if (!persisted) {
+      return NextResponse.json(
+        { error: 'Failed to persist staff update to database.' },
+        { status: 503 }
+      );
+    }
 
     recordAuditLog({
       actorEmail,
@@ -595,7 +581,7 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json(
       {
         message: 'Staff user updated.',
-        persistedToDatabase,
+        persistedToDatabase: true,
         user: toPublicStaffUser(updatedUser),
       },
       { status: 200 }
@@ -642,9 +628,15 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'Staff ID is required.' }, { status: 400 });
     }
 
-    await tryLoadStaffUsersFromMySql();
+    const dbUsers = await loadStaffUsersFromMySql(true);
+    if (!dbUsers) {
+      return NextResponse.json(
+        { error: 'Database unavailable: cannot delete staff user.' },
+        { status: 503 }
+      );
+    }
 
-    const targetUser = staffStore.find((u) => u.id === targetId);
+    const targetUser = dbUsers.find((u) => u.id === targetId);
     if (targetUser && targetUser.email.toLowerCase() === actorEmail.toLowerCase()) {
       return NextResponse.json(
         { error: 'You cannot delete the currently signed-in Super Admin account.' },
@@ -652,14 +644,14 @@ export async function DELETE(request: NextRequest) {
       );
     }
 
-    const idx = staffStore.findIndex((u) => u.id === targetId);
-    const removedInMemory = idx !== -1;
-    if (removedInMemory) {
-      staffStore.splice(idx, 1);
+    const affectedRows = await deleteStaffUserFromMySql(targetId);
+    if (affectedRows < 0) {
+      return NextResponse.json(
+        { error: 'Failed to delete staff user from database.' },
+        { status: 503 }
+      );
     }
-    const deletedInDb = await tryDeleteStaffUserFromMySql(targetId);
-
-    if (!removedInMemory && !deletedInDb) {
+    if (affectedRows === 0) {
       return NextResponse.json({ error: 'Staff account not found.' }, { status: 404 });
     }
 

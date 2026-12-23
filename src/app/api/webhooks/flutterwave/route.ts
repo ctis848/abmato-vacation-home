@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { createMySqlConnection } from '@/lib/db';
 import { recordPaymentLog } from '@/app/api/payments/log/route';
+import { settleFlutterwavePaymentInMySql } from '@/lib/pms/settleFlutterwavePayment';
 
 const FLUTTERWAVE_TIMEOUT_MS = 15_000;
 const MAX_PAYLOAD_BYTES = 256_000;
@@ -109,97 +109,6 @@ async function verifyTransactionWithFlutterwave(params: {
   };
 }
 
-async function persistWebhookOutcomeToMySql(params: {
-  txRef: string;
-  bookingReference?: string | null;
-  gatewayStatus: string;
-  bookingStatus: 'CONFIRMED' | 'CANCELLED' | 'PENDING_PAYMENT';
-  amountNgn: number;
-  chargedAmount: number;
-  currency: string;
-  flwRef?: string;
-}): Promise<boolean> {
-  const conn = await createMySqlConnection();
-  if (!conn) return false;
-
-  try {
-    await conn.beginTransaction();
-
-    let bookingId: number | null = null;
-    const resolvedBookingRef = params.bookingReference?.trim() || null;
-
-    const [txRows] = await conn.execute(
-      `SELECT id, booking_id FROM payment_transactions WHERE payment_reference = ? LIMIT 1`,
-      [params.txRef]
-    );
-
-    if (Array.isArray(txRows) && txRows.length > 0) {
-      const existingTx = txRows[0] as { id: number; booking_id: number | null };
-      bookingId = existingTx.booking_id;
-
-      await conn.execute(
-        `UPDATE payment_transactions
-         SET gateway = 'Flutterwave',
-             gateway_status = ?,
-             amount_ngn = CASE WHEN ? > 0 THEN ? ELSE amount_ngn END,
-             charged_amount = CASE WHEN ? > 0 THEN ? ELSE charged_amount END
-         WHERE id = ?`,
-        [
-          params.gatewayStatus,
-          params.amountNgn,
-          params.amountNgn,
-          params.chargedAmount,
-          params.chargedAmount,
-          existingTx.id,
-        ]
-      );
-    } else if (resolvedBookingRef) {
-      const [bookingRows] = await conn.execute(
-        `SELECT id FROM bookings WHERE booking_reference = ? LIMIT 1`,
-        [resolvedBookingRef]
-      );
-      if (Array.isArray(bookingRows) && bookingRows.length > 0) {
-        bookingId = Number((bookingRows[0] as { id: number }).id);
-      }
-
-      await conn.execute(
-        `INSERT INTO payment_transactions (
-          booking_id, payment_reference, gateway, currency,
-          amount_ngn, charged_amount, gateway_status
-        ) VALUES (?, ?, 'Flutterwave', ?, ?, ?, ?)`,
-        [
-          bookingId,
-          params.txRef,
-          params.currency,
-          params.amountNgn,
-          params.chargedAmount,
-          params.gatewayStatus,
-        ]
-      );
-    }
-
-    if (bookingId !== null) {
-      await conn.execute(`UPDATE bookings SET status = ? WHERE id = ?`, [
-        params.bookingStatus,
-        bookingId,
-      ]);
-    } else if (resolvedBookingRef) {
-      await conn.execute(
-        `UPDATE bookings SET status = ? WHERE booking_reference = ?`,
-        [params.bookingStatus, resolvedBookingRef]
-      );
-    }
-
-    await conn.commit();
-    return true;
-  } catch {
-    await conn.rollback();
-    throw new Error('Failed to persist Flutterwave webhook outcome.');
-  } finally {
-    await conn.end();
-  }
-}
-
 export async function POST(request: NextRequest) {
   const webhookHash = getCleanEnv('FLUTTERWAVE_WEBHOOK_HASH');
   const secretKey = getCleanEnv('FLUTTERWAVE_SECRET_KEY');
@@ -298,6 +207,10 @@ export async function POST(request: NextRequest) {
   const isSuccess = settledStatus === 'successful';
   const isFailed = settledStatus === 'failed' || settledStatus === 'cancelled';
 
+  const normalizedAmountNgn = Number.isFinite(amountNgn)
+    ? Math.round(amountNgn)
+    : 0;
+
   if (!isSuccess && !isFailed) {
     recordPaymentLog({
       id: `PAYLOG-${crypto.randomUUID()}`,
@@ -306,7 +219,7 @@ export async function POST(request: NextRequest) {
       source: 'WEBHOOK',
       gateway: 'Flutterwave',
       channel: verification.paymentType ?? txData?.payment_type ?? null,
-      amountNGN: Number.isFinite(amountNgn) ? Math.round(amountNgn) : 0,
+      amountNGN: normalizedAmountNgn,
       currency: displayCurrency,
       status: 'PENDING',
       guestName: txData?.customer?.name ?? null,
@@ -327,52 +240,70 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const normalizedAmountNgn = Number.isFinite(amountNgn)
-    ? Math.round(amountNgn)
-    : 0;
-  const normalizedChargedAmount = Number.isFinite(chargedAmount)
-    ? chargedAmount
-    : 0;
+  const gatewayStatus = isSuccess ? 'SUCCESS' : 'FAILED';
+  const providerRef = verification.flwRef ?? txData?.flw_ref ?? transactionId ?? txRef;
 
   try {
-    const persisted = await persistWebhookOutcomeToMySql({
-      txRef,
+    const settlement = await settleFlutterwavePaymentInMySql({
+      paymentReference: txRef,
+      transactionId: providerRef,
       bookingReference: txData?.meta?.bookingReference ?? null,
-      gatewayStatus: isSuccess ? 'SUCCESS' : 'FAILED',
-      bookingStatus: isSuccess ? 'CONFIRMED' : 'PENDING_PAYMENT',
-      amountNgn: normalizedAmountNgn,
-      chargedAmount: normalizedChargedAmount,
+      amountNGN: normalizedAmountNgn,
       currency: displayCurrency,
-      flwRef: verification.flwRef ?? txData?.flw_ref,
+      channel: verification.paymentType ?? txData?.payment_type ?? null,
+      gatewayStatus,
+      source: 'WEBHOOK',
+      guestName: txData?.customer?.name ?? null,
+      guestEmail: txData?.customer?.email ?? null,
+      location: txData?.meta?.location ?? null,
     });
 
     recordPaymentLog({
       id: `PAYLOG-${crypto.randomUUID()}`,
       paymentReference: txRef,
-      bookingReference: txData?.meta?.bookingReference ?? null,
+      bookingReference: settlement.bookingReference ?? txData?.meta?.bookingReference ?? null,
       source: 'WEBHOOK',
       gateway: 'Flutterwave',
       channel: verification.paymentType ?? txData?.payment_type ?? null,
       amountNGN: normalizedAmountNgn,
       currency: displayCurrency,
-      status: isSuccess ? 'SUCCESS' : 'FAILED',
+      status: gatewayStatus,
       guestName: txData?.customer?.name ?? null,
       guestEmail: txData?.customer?.email ?? null,
       location: txData?.meta?.location ?? null,
       recordedAt: new Date().toISOString(),
     });
 
+    if (!settlement.settled && isSuccess && settlement.error) {
+      return NextResponse.json(
+        {
+          received: true,
+          verified: true,
+          persisted: false,
+          txRef,
+          bookingReference: settlement.bookingReference,
+          status: settlement.bookingStatus ?? 'PENDING_PAYMENT',
+          warning: settlement.error,
+        },
+        { status: 200 }
+      );
+    }
+
     return NextResponse.json(
       {
         received: true,
         verified: true,
-        persisted,
+        persisted: settlement.settled || settlement.alreadySettled,
+        alreadySettled: settlement.alreadySettled,
+        ledgerInserted: settlement.ledgerInserted,
         txRef,
-        status: isSuccess ? 'CONFIRMED' : 'PENDING_PAYMENT',
+        bookingReference: settlement.bookingReference,
+        status: settlement.bookingStatus ?? (isSuccess ? 'CONFIRMED' : 'PENDING_PAYMENT'),
       },
       { status: 200 }
     );
-  } catch {
+  } catch (err) {
+    console.error('[webhooks/flutterwave] settlement failed:', err);
     return NextResponse.json(
       { error: 'Database persistence error.' },
       { status: 500 }
