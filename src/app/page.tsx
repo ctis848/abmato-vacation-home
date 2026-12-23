@@ -219,7 +219,7 @@ function writeSessionConfirmedBookings(records: BookingRecord[]): void {
   try {
     window.sessionStorage.setItem(
       CONFIRMED_BOOKINGS_STORAGE_KEY,
-      JSON.stringify(records)
+      JSON.stringify(records.slice(0, 100))
     );
   } catch {
     // Ignore storage errors
@@ -235,7 +235,9 @@ function mergeBookingsByReference(
     map.set(b.bookingReference.toUpperCase(), b);
   }
   for (const b of primary) {
-    map.set(b.bookingReference.toUpperCase(), b);
+    const key = b.bookingReference.toUpperCase();
+    const prev = map.get(key);
+    map.set(key, prev ? { ...prev, ...b } : b);
   }
   return Array.from(map.values()).sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt)
@@ -419,7 +421,9 @@ export default function HomePage() {
       setCallbackBanner({
         tone: 'info',
         title: 'Verifying Flutterwave Payment…',
-        detail: `Confirming reference ${paymentReference || params.transactionId} with the server ledger.`,
+        detail: `Confirming reference ${
+          paymentReference || params.transactionId
+        } with the server ledger.`,
         txRef: params.txRef,
         transactionId: params.transactionId,
         bookingReference: params.bookingReference,
@@ -445,25 +449,26 @@ export default function HomePage() {
 
         const verifyData = await verifyRes.json().catch(() => null);
         const settledRef: string | undefined =
-          verifyData?.settlement?.bookingReference || params.bookingReference;
+          verifyData?.settlement?.bookingReference ||
+          verifyData?.bookingReference ||
+          params.bookingReference;
 
-        const merged = await refreshBookings();
+        let merged = await refreshBookings();
 
-        if (settledRef) {
+        const lookupTarget = settledRef || params.txRef;
+        if (lookupTarget) {
           try {
             const lookupRes = await fetch(
-              `/api/bookings/${encodeURIComponent(settledRef)}`,
+              `/api/bookings?reference=${encodeURIComponent(lookupTarget)}`,
               { cache: 'no-store' }
             );
             if (lookupRes.ok) {
               const lookupData = await lookupRes.json().catch(() => null);
               if (lookupData?.booking) {
                 const record = lookupData.booking as BookingRecord;
-                setBookings((prev) => {
-                  const next = mergeBookingsByReference([record], prev);
-                  writeSessionConfirmedBookings(next);
-                  return next;
-                });
+                merged = mergeBookingsByReference([record], merged);
+                setBookings(merged);
+                writeSessionConfirmedBookings(merged);
               }
             }
           } catch {
@@ -481,21 +486,39 @@ export default function HomePage() {
           ) ?? null;
 
         if (verifyRes.ok && verifyData?.verified) {
+          const confirmedRecord: BookingRecord | null = matched
+            ? {
+                ...matched,
+                status:
+                  (verifyData?.bookingStatus as BookingRecord['status']) ||
+                  (matched.status === 'PENDING_PAYMENT'
+                    ? 'CONFIRMED'
+                    : matched.status),
+              }
+            : null;
+
+          if (confirmedRecord) {
+            const promoted = mergeBookingsByReference([confirmedRecord], merged);
+            setBookings(promoted);
+            writeSessionConfirmedBookings(promoted);
+          }
+
           setCallbackBanner({
             tone: 'success',
-            title: matched
-              ? `Reservation Confirmed (${matched.bookingReference})`
+            title: confirmedRecord
+              ? `Reservation Confirmed (${confirmedRecord.bookingReference})`
               : 'Payment Verified & Settled',
-            detail: matched
-              ? `${matched.unit.name} is ${matched.status}. Open My Bookings to view receipts or check in online.`
+            detail: confirmedRecord
+              ? `${confirmedRecord.unit.name} is ${confirmedRecord.status}. Open My Bookings to view receipts or check in online.`
               : 'Payment was verified by Flutterwave. Use Lookup by Reference or Email in My Bookings if your hold is still reconciling.',
             txRef: params.txRef,
             transactionId: params.transactionId,
-            bookingReference: matched?.bookingReference ?? settledRef,
+            bookingReference: confirmedRecord?.bookingReference ?? settledRef,
           });
-          if (matched?.guest.email) {
-            setLookupQuery(matched.guest.email);
+          if (confirmedRecord?.guest.email) {
+            setLookupQuery(confirmedRecord.guest.email);
           }
+          window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
           setBookingsModalOpen(true);
         } else {
           setCallbackBanner({
@@ -788,7 +811,9 @@ export default function HomePage() {
     const primaryDept: ServiceDepartment =
       chosenMenuObjects[0]?.department ?? serviceDepartment;
 
-    const idempotencyKey = `srv-${serviceLocation.toLowerCase()}-${normalizeRoomToken(cleanRoomRef)}-${Date.now()}`;
+    const idempotencyKey = `srv-${serviceLocation.toLowerCase()}-${normalizeRoomToken(
+      cleanRoomRef
+    )}-${Date.now()}`;
 
     setServiceSubmitting(true);
     try {

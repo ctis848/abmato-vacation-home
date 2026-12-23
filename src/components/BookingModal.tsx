@@ -23,7 +23,6 @@ const DEFAULT_GATEWAY: PaymentGateway = 'Flutterwave';
 const DEFAULT_PUBLIC_ORIGIN =
   'https://abmato-web-838665130277.us-east1.run.app';
 const PENDING_CHECKOUT_STORAGE_KEY = 'abmato_pending_checkout';
-const CONFIRMED_BOOKINGS_STORAGE_KEY = 'abmato_confirmed_bookings';
 
 const PICKUP_RIDE_FEES_NGN: Record<PickupRideOption, number> = {
   NONE: 0,
@@ -113,27 +112,6 @@ function getSafePublicOrigin(): string {
   return DEFAULT_PUBLIC_ORIGIN;
 }
 
-function persistConfirmedBookingToSession(record: BookingRecord) {
-  if (typeof window === 'undefined') return;
-  try {
-    const raw = window.sessionStorage.getItem(CONFIRMED_BOOKINGS_STORAGE_KEY);
-    const existing = raw ? (JSON.parse(raw) as BookingRecord[]) : [];
-    const filtered = Array.isArray(existing)
-      ? existing.filter(
-          (item) =>
-            item.bookingReference !== record.bookingReference &&
-            item.paymentReference !== record.paymentReference
-        )
-      : [];
-    window.sessionStorage.setItem(
-      CONFIRMED_BOOKINGS_STORAGE_KEY,
-      JSON.stringify([record, ...filtered].slice(0, 50))
-    );
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 export default function BookingModal({
   unit,
   currency,
@@ -154,12 +132,10 @@ export default function BookingModal({
   const [country, setCountry] = useState('Nigeria');
   const [specialRequests, setSpecialRequests] = useState('');
 
-  // Guest Pickup Ride Service State
   const [pickupRide, setPickupRide] = useState<PickupRideOption>('NONE');
   const [pickupPoint, setPickupPoint] = useState('');
   const [pickupArrivalTime, setPickupArrivalTime] = useState('');
 
-  // Draggable Popup State
   const [dragOffset, setDragOffset] = useState<ModalDragOffset>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const dragStartRef = useRef<{
@@ -177,169 +153,10 @@ export default function BookingModal({
 
   useEffect(() => {
     if (!unit) return;
-    queueMicrotask(() => {
-      setGateway(DEFAULT_GATEWAY);
-      setFormError(null);
-    });
+    setGateway(DEFAULT_GATEWAY);
+    setFormError(null);
+    setConfirmedRecord(null);
   }, [unit]);
-
-  // Verify and finalize reservation when returning from Flutterwave redirect
-  useEffect(() => {
-    if (!unit || typeof window === 'undefined') return;
-
-    const params = new URLSearchParams(window.location.search);
-    const paymentFlag = params.get('payment');
-    const txRefParam = params.get('tx_ref')?.trim() ?? '';
-    const txIdParam = params.get('transaction_id')?.trim() ?? '';
-    const statusParam = params.get('status')?.trim().toLowerCase() ?? '';
-
-    if (paymentFlag !== 'flutterwave' && !txRefParam && !txIdParam) {
-      return;
-    }
-
-    const rawPending = window.sessionStorage.getItem(
-      PENDING_CHECKOUT_STORAGE_KEY
-    );
-    if (!rawPending) return;
-
-    let pending: PendingCheckoutPayload | null = null;
-    try {
-      pending = JSON.parse(rawPending) as PendingCheckoutPayload;
-    } catch {
-      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
-      return;
-    }
-
-    if (!pending || pending.unitId !== unit.id) return;
-
-    const resolvedRef = txRefParam || pending.paymentReference;
-    if (!resolvedRef) return;
-
-    if (statusParam === 'cancelled' || statusParam === 'failed') {
-      window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
-      queueMicrotask(() => {
-        setFormError(
-          'Flutterwave payment was not completed. No reservation was locked.'
-        );
-      });
-      return;
-    }
-
-    let cancelled = false;
-    const activePending = pending;
-
-    const finalizeAfterRedirect = async () => {
-      setIsProcessing(true);
-      setFormError(null);
-      try {
-        const verifyRes = await fetch('/api/payments/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            gateway: DEFAULT_GATEWAY,
-            paymentReference: resolvedRef,
-            bookingReference: activePending.bookingReference,
-            transactionId: txIdParam || undefined,
-            amountNGN: activePending.quote.totalAmountNGN,
-            guestName: activePending.guest.fullName,
-            guestEmail: activePending.guest.email,
-            location: unit.location,
-            source: 'INITIAL_BOOKING',
-          }),
-        });
-
-        const verifyData = await verifyRes.json().catch(() => null);
-        if (cancelled) return;
-
-        if (!verifyRes.ok || !verifyData?.verified) {
-          setFormError(
-            verifyData?.error ||
-              'Flutterwave payment could not be verified yet.'
-          );
-          setIsProcessing(false);
-          return;
-        }
-
-        const resolvedBookingRef =
-          (typeof verifyData?.settlement?.bookingReference === 'string' &&
-            verifyData.settlement.bookingReference) ||
-          activePending.bookingReference ||
-          `ABM-2026-${Math.floor(
-            100000 + (Number(activePending.quote.totalAmountNGN) % 899999)
-          )}`;
-
-        let finalRecord: BookingRecord = {
-          bookingReference: resolvedBookingRef,
-          unit,
-          guest: activePending.guest,
-          quote: activePending.quote,
-          gateway: DEFAULT_GATEWAY,
-          paymentReference: resolvedRef,
-          status: 'CONFIRMED',
-          createdAt: activePending.createdAt || new Date().toISOString(),
-        };
-
-        try {
-          const lookupRes = await fetch(
-            `/api/bookings/${encodeURIComponent(resolvedBookingRef)}`,
-            { cache: 'no-store' }
-          );
-          if (lookupRes.ok) {
-            const lookupData = await lookupRes.json().catch(() => null);
-            if (lookupData?.booking) {
-              finalRecord = lookupData.booking as BookingRecord;
-            }
-          } else if (!activePending.bookingReference) {
-            const bookingRes = await fetch('/api/bookings', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                unitId: unit.id,
-                checkIn: activePending.checkIn,
-                checkOut: activePending.checkOut,
-                guests: activePending.guests,
-                guest: activePending.guest,
-                gateway: DEFAULT_GATEWAY,
-                paymentReference: resolvedRef,
-                currency: activePending.currency,
-                bookingSource: 'INITIAL_BOOKING',
-              }),
-            });
-            const bookingData = await bookingRes.json().catch(() => null);
-            if (bookingRes.ok && bookingData?.booking) {
-              finalRecord = bookingData.booking as BookingRecord;
-            }
-          }
-        } catch {
-          // Keep verified local confirmation record fallback
-        }
-
-        persistConfirmedBookingToSession(finalRecord);
-        window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
-        const cleanUrl = new URL(window.location.href);
-        cleanUrl.searchParams.delete('payment');
-        cleanUrl.searchParams.delete('status');
-        cleanUrl.searchParams.delete('tx_ref');
-        cleanUrl.searchParams.delete('transaction_id');
-        window.history.replaceState({}, '', cleanUrl.toString());
-
-        if (cancelled) return;
-        setIsProcessing(false);
-        setConfirmedRecord(finalRecord);
-        onBookingConfirmed(finalRecord);
-      } catch {
-        if (cancelled) return;
-        setFormError('Network error while verifying Flutterwave payment.');
-        setIsProcessing(false);
-      }
-    };
-
-    void finalizeAfterRedirect();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [unit, onBookingConfirmed]);
 
   useEffect(() => {
     if (!isDragging) return;
@@ -491,12 +308,14 @@ export default function BookingModal({
             guest: guestInfo,
             gateway: selectedGateway,
             currency,
+            displayCurrency: currency,
             bookingSource: 'INITIAL_BOOKING',
           }),
         });
         const holdData = await holdRes.json().catch(() => null);
         if (holdRes.ok && holdData?.booking?.bookingReference) {
           holdBookingReference = String(holdData.booking.bookingReference);
+          onBookingConfirmed(holdData.booking as BookingRecord);
         }
       } catch {
         // Proceed to initialize checkout if hold creation is unavailable
@@ -579,7 +398,6 @@ export default function BookingModal({
         }}
         className="bg-white rounded-xl max-w-4xl w-full shadow-2xl border border-stone-200 overflow-hidden my-8"
       >
-        {/* Draggable Modal Header */}
         <div
           onPointerDown={handleHeaderPointerDown}
           title="Drag header to move booking popup"
@@ -610,79 +428,14 @@ export default function BookingModal({
         {confirmedRecord ? (
           <div className="p-6 sm:p-8 space-y-6">
             <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs uppercase tracking-wider font-bold text-emerald-700">
-                  Reservation &amp; Payment Confirmed
-                </p>
-                {pickupRide !== 'NONE' && (
-                  <span className="bg-amber-100 text-amber-900 border border-amber-300 text-xs font-bold px-3 py-1 rounded-full">
-                    Pickup Ride Requested ({PICKUP_RIDE_LABELS[pickupRide]})
-                  </span>
-                )}
-              </div>
+              <p className="text-xs uppercase tracking-wider font-bold text-emerald-700">
+                Reservation &amp; Payment Confirmed
+              </p>
               <h3 className="font-serif text-2xl font-bold text-stone-900 mt-1">
                 Booking Reference: {confirmedRecord.bookingReference}
               </h3>
-              <p className="text-sm text-stone-600 mt-1">
-                Payment processed via <strong>{confirmedRecord.gateway}</strong>{' '}
-                (Ref:{' '}
-                <span className="font-mono">
-                  {confirmedRecord.paymentReference}
-                </span>
-                ).
-              </p>
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm bg-stone-50 p-5 rounded-lg border border-stone-200">
-              <div>
-                <p className="text-stone-500">Guest</p>
-                <p className="font-semibold text-stone-900">
-                  {confirmedRecord.guest.fullName}
-                </p>
-                <p className="text-stone-600">{confirmedRecord.guest.email}</p>
-              </div>
-              <div>
-                <p className="text-stone-500">Stay Dates &amp; Guests</p>
-                <p className="font-semibold text-stone-900">
-                  {confirmedRecord.quote.checkIn} &rarr;{' '}
-                  {confirmedRecord.quote.checkOut} ({confirmedRecord.quote.nights}{' '}
-                  nights)
-                </p>
-                <p className="text-stone-600">
-                  {confirmedRecord.quote.guests} Guest(s)
-                </p>
-              </div>
-              <div>
-                <p className="text-stone-500">Property</p>
-                <p className="font-semibold text-stone-900">
-                  {confirmedRecord.unit.name} &mdash; {confirmedRecord.unit.city}
-                </p>
-                {branchPhone && (
-                  <p className="text-xs text-stone-500">Desk: {branchPhone}</p>
-                )}
-              </div>
-              <div>
-                <p className="text-stone-500">Total Paid</p>
-                <p className="text-lg font-bold text-[#dfa974]">
-                  {formatMoneyFromNGN(
-                    confirmedRecord.quote.totalAmountNGN,
-                    currency
-                  )}
-                </p>
-              </div>
-              {confirmedRecord.guest.specialRequests && (
-                <div className="sm:col-span-2 pt-2 border-t border-stone-200">
-                  <p className="text-stone-500">
-                    Pickup Request &amp; Special Notes
-                  </p>
-                  <p className="font-medium text-stone-900">
-                    {confirmedRecord.guest.specialRequests}
-                  </p>
-                </div>
-              )}
-            </div>
-
-            <div className="flex justify-end gap-3">
+            <div className="flex justify-end">
               <button
                 type="button"
                 onClick={onClose}
@@ -697,13 +450,11 @@ export default function BookingModal({
             onSubmit={handleConfirmAndPay}
             className="p-6 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8"
           >
-            {/* Left Column: Stay Dates, Guest Info & Payment Gateway */}
             <div className="lg:col-span-7 space-y-6">
               <p className="text-sm text-stone-600 leading-relaxed">
                 {unit.description}
               </p>
 
-              {/* Dates & Guests */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-xs font-semibold uppercase text-stone-600 mb-1">
@@ -745,7 +496,6 @@ export default function BookingModal({
                 </div>
               </div>
 
-              {/* Availability Status Banner */}
               {availability.available ? (
                 <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium px-4 py-2.5 rounded">
                   &checkmark; Available for {quote.nights} night(s) from{' '}
@@ -757,7 +507,6 @@ export default function BookingModal({
                 </div>
               )}
 
-              {/* Pickup Ride Service Selector */}
               <div className="bg-stone-50 border border-stone-200 rounded-lg p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <label className="block text-xs font-semibold uppercase text-stone-700">
@@ -795,48 +544,36 @@ export default function BookingModal({
                 </select>
 
                 {pickupRide !== 'NONE' && (
-                  <>
-                    <div className="bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold px-3 py-2 rounded">
-                      &#10003; Pickup request will be attached to this booking
-                      order.
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-600 mb-1">
+                        {pickupRide === 'AIRPORT_PICKUP'
+                          ? 'Airport / Terminal / Flight *'
+                          : 'Pickup Location / Address *'}
+                      </label>
+                      <input
+                        type="text"
+                        value={pickupPoint}
+                        onChange={(e) => setPickupPoint(e.target.value)}
+                        className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                        required
+                      />
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                      <div>
-                        <label className="block text-xs font-semibold text-stone-600 mb-1">
-                          {pickupRide === 'AIRPORT_PICKUP'
-                            ? 'Airport / Terminal / Flight *'
-                            : 'Pickup Location / Address *'}
-                        </label>
-                        <input
-                          type="text"
-                          value={pickupPoint}
-                          onChange={(e) => setPickupPoint(e.target.value)}
-                          placeholder={
-                            pickupRide === 'AIRPORT_PICKUP'
-                              ? 'e.g., Lagos Airport / Abuja Airport'
-                              : 'e.g., Station, park, or street address'
-                          }
-                          className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
-                          required
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-stone-600 mb-1">
-                          Arrival Time
-                        </label>
-                        <input
-                          type="time"
-                          value={pickupArrivalTime}
-                          onChange={(e) => setPickupArrivalTime(e.target.value)}
-                          className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
-                        />
-                      </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-stone-600 mb-1">
+                        Arrival Time
+                      </label>
+                      <input
+                        type="time"
+                        value={pickupArrivalTime}
+                        onChange={(e) => setPickupArrivalTime(e.target.value)}
+                        className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
+                      />
                     </div>
-                  </>
+                  </div>
                 )}
               </div>
 
-              {/* Guest Details */}
               <div className="space-y-4">
                 <h3 className="font-serif text-base font-bold text-stone-900 border-b border-stone-200 pb-2">
                   Guest Details
@@ -850,7 +587,6 @@ export default function BookingModal({
                       type="text"
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
-                      placeholder="e.g., Chioma Nwosu"
                       className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
                       required
                     />
@@ -863,7 +599,6 @@ export default function BookingModal({
                       type="email"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
-                      placeholder="guest@example.com"
                       className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
                       required
                     />
@@ -876,7 +611,6 @@ export default function BookingModal({
                       type="tel"
                       value={phone}
                       onChange={(e) => setPhone(e.target.value)}
-                      placeholder="+234 800 000 0000"
                       className="w-full border border-stone-300 rounded px-3 py-2 text-sm text-stone-900 focus:outline-none focus:border-[#dfa974]"
                       required
                     />
@@ -896,7 +630,7 @@ export default function BookingModal({
 
                 <div>
                   <label className="block text-xs font-semibold text-stone-600 mb-1">
-                    Special Requests (Late check-in, dietary notes, etc.)
+                    Special Requests
                   </label>
                   <textarea
                     rows={2}
@@ -907,31 +641,27 @@ export default function BookingModal({
                 </div>
               </div>
 
-              {/* Payment Gateway (Auto-Selected) */}
               <div className="space-y-2.5">
                 <h3 className="font-serif text-base font-bold text-stone-900 border-b border-stone-200 pb-2">
                   Payment Gateway
                 </h3>
-                <div className="grid grid-cols-1 gap-3">
-                  {GATEWAYS.map((item) => (
-                    <div
-                      key={item.id}
-                      aria-selected="true"
-                      className="text-left p-3.5 rounded-lg border border-[#dfa974] bg-amber-50/70 ring-1 ring-[#dfa974]"
-                    >
-                      <p className="font-bold text-sm text-stone-900">
-                        {item.label}
-                      </p>
-                      <p className="text-[11px] text-stone-500 mt-0.5 leading-snug">
-                        {item.subtitle}
-                      </p>
-                    </div>
-                  ))}
-                </div>
+                {GATEWAYS.map((item) => (
+                  <div
+                    key={item.id}
+                    aria-selected="true"
+                    className="text-left p-3.5 rounded-lg border border-[#dfa974] bg-amber-50/70 ring-1 ring-[#dfa974]"
+                  >
+                    <p className="font-bold text-sm text-stone-900">
+                      {item.label}
+                    </p>
+                    <p className="text-[11px] text-stone-500 mt-0.5 leading-snug">
+                      {item.subtitle}
+                    </p>
+                  </div>
+                ))}
               </div>
             </div>
 
-            {/* Right Column: Live Price Breakdown & Pay CTA */}
             <div className="lg:col-span-5 bg-stone-50 border border-stone-200 rounded-xl p-5 flex flex-col justify-between space-y-6">
               <div className="space-y-4">
                 <img
@@ -947,14 +677,13 @@ export default function BookingModal({
                 <div className="space-y-2.5 text-sm border-t border-b border-stone-200 py-4">
                   <div className="flex justify-between text-stone-700">
                     <span>
-                      {formatMoneyFromNGN(unit.nightlyRateNGN, currency)}{' '}
-                      &times; {quote.nights || 1} night(s)
+                      {formatMoneyFromNGN(unit.nightlyRateNGN, currency)} &times;{' '}
+                      {quote.nights || 1} night(s)
                     </span>
                     <span className="font-medium">
                       {formatMoneyFromNGN(quote.nightlySubtotalNGN, currency)}
                     </span>
                   </div>
-
                   {pickupFeeNGN > 0 && (
                     <div className="flex justify-between text-stone-700">
                       <span>{PICKUP_RIDE_LABELS[pickupRide]}</span>
@@ -963,14 +692,12 @@ export default function BookingModal({
                       </span>
                     </div>
                   )}
-
                   <div className="flex justify-between text-stone-700">
                     <span>Cleaning &amp; Housekeeping Fee</span>
                     <span className="font-medium">
                       {formatMoneyFromNGN(quote.cleaningFeeNGN, currency)}
                     </span>
                   </div>
-
                   <div className="flex justify-between text-stone-700">
                     <span>
                       Service Fee ({Math.round(unit.serviceFeeRate * 100)}%)
@@ -979,7 +706,6 @@ export default function BookingModal({
                       {formatMoneyFromNGN(quote.serviceFeeNGN, currency)}
                     </span>
                   </div>
-
                   <div className="flex justify-between text-stone-700">
                     <span>VAT &amp; Hospitality Tax (7.5%)</span>
                     <span className="font-medium">
@@ -1015,11 +741,6 @@ export default function BookingModal({
                         currency
                       )} Now`}
                 </button>
-
-                <p className="text-[11px] text-center text-stone-500">
-                  Instant reservation lock upon Flutterwave payment confirmation
-                  with Abmato Vacation Home.
-                </p>
               </div>
             </div>
           </form>
