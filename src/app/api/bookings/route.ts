@@ -23,6 +23,14 @@ const VALID_GATEWAYS: PaymentGateway[] = ['Flutterwave'];
 const VALID_CURRENCIES: CurrencyCode[] = ['NGN', 'USD', 'EUR', 'GBP'];
 const HOLD_MINUTES = 15;
 
+const STATUS_RANK: Record<BookingStatus, number> = {
+  PENDING_PAYMENT: 1,
+  CONFIRMED: 2,
+  CHECKED_IN: 3,
+  COMPLETED: 4,
+  CANCELLED: 5,
+};
+
 type BookingLifecycleStatus = BookingStatus | 'PENDING_HOLD';
 
 const confirmedBookings: BookingRecord[] = [];
@@ -67,6 +75,7 @@ function toRecordBookingStatus(status: BookingLifecycleStatus): BookingStatus {
   if (status === 'PENDING_HOLD') return 'PENDING_PAYMENT';
   if (
     status === 'CONFIRMED' ||
+    status === 'CHECKED_IN' ||
     status === 'CANCELLED' ||
     status === 'COMPLETED' ||
     status === 'PENDING_PAYMENT'
@@ -86,12 +95,17 @@ function enumerateStayDates(checkIn: string, checkOut: string): string[] {
   return dates;
 }
 
-function getEffectiveUnitAvailability(unit: PropertyUnit): PropertyUnit {
-  const bookedRanges = confirmedBookings
+function getEffectiveUnitAvailability(
+  unit: PropertyUnit,
+  existingBookings: BookingRecord[] = []
+): PropertyUnit {
+  const combined = [...existingBookings, ...confirmedBookings];
+  const bookedRanges = combined
     .filter(
       (b) =>
         b.unit.id === unit.id &&
-        (b.status === 'CONFIRMED' || b.status === 'PENDING_PAYMENT')
+        b.status !== 'CANCELLED' &&
+        b.status !== 'COMPLETED'
     )
     .map((b) => ({
       checkIn: b.quote.checkIn,
@@ -107,12 +121,13 @@ function getEffectiveUnitAvailability(unit: PropertyUnit): PropertyUnit {
 function mapBookingRows(rows: MySqlBookingRow[]): BookingRecord[] {
   if (!Array.isArray(rows)) return [];
 
-  const mapped: BookingRecord[] = [];
+  const byRef = new Map<string, BookingRecord>();
   for (const rawRow of rows) {
     const unit = ABMATO_PROPERTIES.find((item) => item.id === rawRow.unit_id);
     if (!unit) continue;
 
-    mapped.push({
+    const refKey = String(rawRow.booking_reference).toUpperCase();
+    const mapped: BookingRecord = {
       bookingReference: rawRow.booking_reference,
       unit,
       guest: {
@@ -142,10 +157,23 @@ function mapBookingRows(rows: MySqlBookingRow[]): BookingRecord[] {
         rawRow.created_at instanceof Date
           ? rawRow.created_at.toISOString()
           : String(rawRow.created_at),
-    });
+    };
+
+    const existing = byRef.get(refKey);
+    if (!existing) {
+      byRef.set(refKey, mapped);
+    } else if (
+      !existing.paymentReference.startsWith('FLW-') &&
+      rawRow.payment_reference
+    ) {
+      byRef.set(refKey, {
+        ...existing,
+        paymentReference: rawRow.payment_reference,
+      });
+    }
   }
 
-  return mapped;
+  return Array.from(byRef.values());
 }
 
 async function fetchBookingsFromMySql(): Promise<{
@@ -161,8 +189,8 @@ async function fetchBookingsFromMySql(): Promise<{
     pt.payment_reference, pt.gateway
   FROM bookings b
   LEFT JOIN payment_transactions pt ON pt.booking_id = b.id
-  ORDER BY b.id DESC
-  LIMIT 200`;
+  ORDER BY b.id DESC, pt.id DESC
+  LIMIT 400`;
 
   const pool = getMySqlPool();
   if (pool) {
@@ -193,6 +221,13 @@ async function fetchBookingsFromMySql(): Promise<{
   }
 }
 
+function pickHigherStatus(a: BookingStatus, b: BookingStatus): BookingStatus {
+  if (a === 'CANCELLED' || b === 'CANCELLED') {
+    return a === 'CANCELLED' ? a : b;
+  }
+  return (STATUS_RANK[a] ?? 0) >= (STATUS_RANK[b] ?? 0) ? a : b;
+}
+
 async function getMergedBookings(): Promise<{
   bookings: BookingRecord[];
   dbError: string | null;
@@ -200,11 +235,23 @@ async function getMergedBookings(): Promise<{
   const { bookings: dbBookings, dbError } = await fetchBookingsFromMySql();
   const byRef = new Map<string, BookingRecord>();
 
-  for (const b of confirmedBookings) {
-    byRef.set(b.bookingReference.toUpperCase(), b);
-  }
   for (const b of dbBookings) {
     byRef.set(b.bookingReference.toUpperCase(), b);
+  }
+
+  for (const b of confirmedBookings) {
+    const key = b.bookingReference.toUpperCase();
+    const existing = byRef.get(key);
+    if (!existing) {
+      byRef.set(key, b);
+    } else {
+      byRef.set(key, {
+        ...existing,
+        status: pickHigherStatus(existing.status, b.status),
+        paymentReference:
+          existing.paymentReference || b.paymentReference,
+      });
+    }
   }
 
   const merged = Array.from(byRef.values()).sort((a, b) =>
@@ -236,8 +283,9 @@ export async function GET(request: NextRequest) {
   }
 
   if (email) {
+    const emailLower = email.toLowerCase();
     const matches = allBookings.filter(
-      (b) => b.guest.email.toLowerCase() === email.toLowerCase()
+      (b) => b.guest.email.toLowerCase() === emailLower
     );
     return NextResponse.json(
       {
@@ -603,6 +651,24 @@ export async function POST(request: NextRequest) {
           bookingSource,
         ]
       );
+
+      const extraCharges: Array<{ type: 'ADDON_CHARGE' | 'TAX'; desc: string; ngn: number }> = [
+        { type: 'ADDON_CHARGE', desc: 'Cleaning fee', ngn: quote.cleaningFeeNGN },
+        { type: 'ADDON_CHARGE', desc: 'Service fee', ngn: quote.serviceFeeNGN },
+        { type: 'TAX', desc: 'Stay tax', ngn: quote.taxNGN },
+      ];
+
+      for (const ch of extraCharges) {
+        const minor = Math.round(ch.ngn * 100);
+        if (minor > 0) {
+          await conn.execute(
+            `INSERT INTO folio_entries (
+              booking_id, entry_type, description, amount_minor, currency, created_by
+            ) VALUES (?, ?, ?, ?, 'NGN', ?)`,
+            [bookingId, ch.type, ch.desc, minor, bookingSource]
+          );
+        }
+      }
 
       const txStatus = initialStatus === 'CONFIRMED' ? 'SUCCESS' : 'PENDING';
       await conn.execute(
