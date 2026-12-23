@@ -64,6 +64,7 @@ const AUTH_SECRET =
 let cachedStaffUsers: StoredStaffUser[] | null = null;
 let cachedStaffExpiresAt = 0;
 let inFlightStaffLoad: Promise<StoredStaffUser[] | null> | null = null;
+let roleEnumUpgradeAttempted = false;
 
 function legacySha256(password: string): string {
   return crypto.createHash('sha256').update(password.trim()).digest('hex');
@@ -193,37 +194,82 @@ function resolveActor(
   };
 }
 
-async function persistStaffUserToMySql(user: StoredStaffUser): Promise<boolean> {
+async function tryUpgradeStaffRoleEnum(): Promise<void> {
+  if (roleEnumUpgradeAttempted) return;
+  roleEnumUpgradeAttempted = true;
+
   const pool = getMySqlPool();
-  if (!pool) return false;
+  if (!pool) return;
 
   try {
-    await pool.execute(
-      `INSERT INTO staff_users (
-        id, full_name, email, password_hash, role, location, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON DUPLICATE KEY UPDATE
-        full_name = VALUES(full_name),
-        email = VALUES(email),
-        password_hash = VALUES(password_hash),
-        role = VALUES(role),
-        location = VALUES(location),
-        is_active = VALUES(is_active)`,
-      [
-        user.id,
-        user.fullName,
-        user.email,
-        user.passwordHash,
-        user.role,
-        user.location,
-        user.isActive ? 1 : 0,
-      ]
-    );
+    await pool.execute(`
+      ALTER TABLE staff_users
+      MODIFY COLUMN role ENUM(
+        'SUPER_ADMIN',
+        'ADMIN',
+        'CEO',
+        'MANAGER',
+        'ACCOUNTANT',
+        'AUDIT',
+        'RECEPTIONIST',
+        'KITCHEN_BAR_STAFF',
+        'HOUSEKEEPING'
+      ) NOT NULL
+    `);
+  } catch {
+    // Expected when the runtime DB user lacks ALTER privileges.
+  }
+}
+
+async function persistStaffUserToMySql(
+  user: StoredStaffUser
+): Promise<{ ok: boolean; error?: string }> {
+  const pool = getMySqlPool();
+  if (!pool) {
+    return { ok: false, error: 'Database pool unavailable.' };
+  }
+
+  const params = [
+    user.id,
+    user.fullName,
+    user.email,
+    user.passwordHash,
+    user.role,
+    user.location,
+    user.isActive ? 1 : 0,
+  ];
+  const sql = `INSERT INTO staff_users (
+      id, full_name, email, password_hash, role, location, is_active
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE
+      full_name = VALUES(full_name),
+      email = VALUES(email),
+      password_hash = VALUES(password_hash),
+      role = VALUES(role),
+      location = VALUES(location),
+      is_active = VALUES(is_active)`;
+
+  try {
+    await pool.execute(sql, params);
     invalidateStaffCache();
-    return true;
+    return { ok: true };
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown MySQL error';
+    if (message.toLowerCase().includes('truncated') || message.includes('1265')) {
+      await tryUpgradeStaffRoleEnum();
+      try {
+        await pool.execute(sql, params);
+        invalidateStaffCache();
+        return { ok: true };
+      } catch (retryErr) {
+        const retryMsg =
+          retryErr instanceof Error ? retryErr.message : message;
+        console.error('[staff] persistStaffUserToMySql retry failed:', retryErr);
+        return { ok: false, error: retryMsg };
+      }
+    }
     console.error('[staff] persistStaffUserToMySql failed:', err);
-    return false;
+    return { ok: false, error: message };
   }
 }
 
@@ -436,9 +482,13 @@ export async function POST(request: NextRequest) {
     };
 
     const persisted = await persistStaffUserToMySql(newUser);
-    if (!persisted) {
+    if (!persisted.ok) {
       return NextResponse.json(
-        { error: 'Failed to persist staff user to database.' },
+        {
+          error: persisted.error
+            ? `Failed to persist staff user to database: ${persisted.error}`
+            : 'Failed to persist staff user to database.',
+        },
         { status: 503 }
       );
     }
@@ -538,9 +588,13 @@ export async function PATCH(request: NextRequest) {
       };
 
       const persisted = await persistStaffUserToMySql(updatedUser);
-      if (!persisted) {
+      if (!persisted.ok) {
         return NextResponse.json(
-          { error: 'Failed to persist new password to database.' },
+          {
+            error: persisted.error
+              ? `Failed to persist new password to database: ${persisted.error}`
+              : 'Failed to persist new password to database.',
+          },
           { status: 503 }
         );
       }
@@ -639,9 +693,13 @@ export async function PATCH(request: NextRequest) {
     };
 
     const persisted = await persistStaffUserToMySql(updatedUser);
-    if (!persisted) {
+    if (!persisted.ok) {
       return NextResponse.json(
-        { error: 'Failed to persist staff update to database.' },
+        {
+          error: persisted.error
+            ? `Failed to persist staff update to database: ${persisted.error}`
+            : 'Failed to persist staff update to database.',
+        },
         { status: 503 }
       );
     }
