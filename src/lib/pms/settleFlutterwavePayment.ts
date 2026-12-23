@@ -26,6 +26,59 @@ export interface FlutterwaveSettlementResult {
   error?: string;
 }
 
+async function resolveValidUnitId(
+  conn: { query: <T extends RowDataPacket[]>(sql: string, params?: unknown[]) => Promise<[T, unknown]> },
+  location?: string | null
+): Promise<string> {
+  const candidateIds = ABMATO_PROPERTIES.map((u) => u.id).filter(Boolean);
+
+  if (location?.trim()) {
+    const locLower = location.trim().toLowerCase();
+    const locCandidateIds = ABMATO_PROPERTIES.filter(
+      (u) => u.location.toLowerCase() === locLower
+    ).map((u) => u.id);
+
+    if (locCandidateIds.length > 0) {
+      const placeholders = locCandidateIds.map(() => '?').join(', ');
+      const [rows] = await conn.query<RowDataPacket[]>(
+        `SELECT id FROM property_units WHERE id IN (${placeholders}) ORDER BY id ASC LIMIT 1`,
+        locCandidateIds
+      );
+      if (rows.length > 0 && rows[0].id) {
+        return String(rows[0].id);
+      }
+    }
+
+    const [locRows] = await conn.query<RowDataPacket[]>(
+      `SELECT id FROM property_units WHERE LOWER(location) = ? ORDER BY id ASC LIMIT 1`,
+      [locLower]
+    );
+    if (locRows.length > 0 && locRows[0].id) {
+      return String(locRows[0].id);
+    }
+  }
+
+  if (candidateIds.length > 0) {
+    const placeholders = candidateIds.map(() => '?').join(', ');
+    const [rows] = await conn.query<RowDataPacket[]>(
+      `SELECT id FROM property_units WHERE id IN (${placeholders}) ORDER BY id ASC LIMIT 1`,
+      candidateIds
+    );
+    if (rows.length > 0 && rows[0].id) {
+      return String(rows[0].id);
+    }
+  }
+
+  const [fallbackRows] = await conn.query<RowDataPacket[]>(
+    `SELECT id FROM property_units ORDER BY id ASC LIMIT 1`
+  );
+  if (fallbackRows.length > 0 && fallbackRows[0].id) {
+    return String(fallbackRows[0].id);
+  }
+
+  throw new Error('No property_units rows exist to satisfy fk_bookings_unit.');
+}
+
 export async function settleFlutterwavePaymentInMySql(
   input: FlutterwaveSettlementInput
 ): Promise<FlutterwaveSettlementResult> {
@@ -111,12 +164,7 @@ export async function settleFlutterwavePaymentInMySql(
 
     // Backfill a bookings row for verified payments that have no pre-existing hold
     if (!bookingId && status === 'SUCCESS') {
-      const matchedUnit =
-        ABMATO_PROPERTIES.find(
-          (u) =>
-            input.location &&
-            u.location.toLowerCase() === input.location.trim().toLowerCase()
-        ) ?? ABMATO_PROPERTIES[0];
+      const resolvedUnitId = await resolveValidUnitId(conn, input.location);
 
       bookingReference =
         bookingReference ||
@@ -135,7 +183,7 @@ export async function settleFlutterwavePaymentInMySql(
          )`,
         [
           bookingReference,
-          matchedUnit?.id ?? 'abmato-rm-101',
+          resolvedUnitId,
           input.guestName?.trim() || 'Flutterwave Guest',
           input.guestEmail?.trim().toLowerCase() || 'guest@abmatos.com',
           amountNgnRounded,

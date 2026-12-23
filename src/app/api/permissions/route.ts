@@ -199,22 +199,21 @@ export async function PATCH(request: NextRequest) {
     ) {
       return NextResponse.json(
         {
-          error:
-            'Select a configurable role (ADMIN, RECEPTIONIST, KITCHEN_BAR_STAFF, or HOUSEKEEPING).',
+          error: `Select a configurable role (${CONFIGURABLE_STAFF_ROLES.join(', ')}).`,
         },
         { status: 400 }
       );
     }
 
-    const nextPermissions = Array.isArray(body.permissions)
-      ? Array.from(
-          new Set<RbacPermission>(
-            body.permissions.filter((p): p is RbacPermission =>
+    const nextPermissions = Array.from(
+      new Set<RbacPermission>(
+        Array.isArray(body.permissions)
+          ? body.permissions.filter((p): p is RbacPermission =>
               ALL_RBAC_PERMISSIONS.includes(p)
             )
-          )
-        )
-      : [];
+          : []
+      )
+    );
 
     const roleKey = targetRole as Exclude<StaffRole, 'SUPER_ADMIN'>;
 

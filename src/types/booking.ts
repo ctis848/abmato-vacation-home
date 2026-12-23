@@ -46,6 +46,10 @@ export interface GuestBillCharge {
 export type StaffRole =
   | 'SUPER_ADMIN'
   | 'ADMIN'
+  | 'CEO'
+  | 'MANAGER'
+  | 'ACCOUNTANT'
+  | 'AUDIT'
   | 'RECEPTIONIST'
   | 'KITCHEN_BAR_STAFF'
   | 'HOUSEKEEPING';

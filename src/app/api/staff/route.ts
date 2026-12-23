@@ -37,6 +37,10 @@ interface SessionPayload {
 const VALID_ROLES: StaffRole[] = [
   'SUPER_ADMIN',
   'ADMIN',
+  'CEO',
+  'MANAGER',
+  'ACCOUNTANT',
+  'AUDIT',
   'RECEPTIONIST',
   'KITCHEN_BAR_STAFF',
   'HOUSEKEEPING',
@@ -468,7 +472,9 @@ export async function PATCH(request: NextRequest) {
       id?: string;
       userId?: string;
       targetEmail?: string;
-      action?: 'UPDATE_PROFILE' | 'CHANGE_PASSWORD';
+      action?: 'UPDATE_PROFILE' | 'CHANGE_PASSWORD' | 'SELF_CHANGE_PASSWORD';
+      currentPassword?: string;
+      newPassword?: string;
       fullName?: string;
       email?: string;
       password?: string;
@@ -479,7 +485,80 @@ export async function PATCH(request: NextRequest) {
       actorRole?: StaffRole;
     };
 
-    const { actorEmail, actorRole } = resolveActor(request, body);
+    const { actorEmail, actorRole, authenticated } = resolveActor(request, body);
+
+    if (body.action === 'SELF_CHANGE_PASSWORD') {
+      const selfEmail = (
+        authenticated ? actorEmail : body.targetEmail || body.email || actorEmail
+      )
+        .trim()
+        .toLowerCase();
+      const currentPassword = body.currentPassword?.trim() ?? '';
+      const nextPassword = (body.newPassword || body.password || '').trim();
+
+      if (!selfEmail || !currentPassword || nextPassword.length < 8) {
+        return NextResponse.json(
+          {
+            error:
+              'Current password and a new password (min 8 chars) are required.',
+          },
+          { status: 400 }
+        );
+      }
+
+      const dbUsers = await loadStaffUsersFromMySql(true);
+      if (!dbUsers) {
+        return NextResponse.json(
+          { error: 'Database unavailable: cannot update password.' },
+          { status: 503 }
+        );
+      }
+
+      const index = dbUsers.findIndex(
+        (u) => u.email.toLowerCase() === selfEmail && u.isActive
+      );
+      if (index === -1) {
+        return NextResponse.json(
+          { error: 'Active staff account not found.' },
+          { status: 404 }
+        );
+      }
+
+      const currentUser = dbUsers[index];
+      if (!verifyPassword(currentPassword, currentUser.passwordHash)) {
+        return NextResponse.json(
+          { error: 'Current password is incorrect.' },
+          { status: 401 }
+        );
+      }
+
+      const updatedUser: StoredStaffUser = {
+        ...currentUser,
+        passwordHash: hashPassword(nextPassword),
+      };
+
+      const persisted = await persistStaffUserToMySql(updatedUser);
+      if (!persisted) {
+        return NextResponse.json(
+          { error: 'Failed to persist new password to database.' },
+          { status: 503 }
+        );
+      }
+
+      recordAuditLog({
+        actorEmail: currentUser.email,
+        actorRole: currentUser.role,
+        action: 'STAFF_PASSWORD_UPDATED',
+        entityType: 'STAFF',
+        entityId: currentUser.id,
+        details: `Staff user ${currentUser.email} changed their own password.`,
+      });
+
+      return NextResponse.json(
+        { message: 'Your password has been updated.' },
+        { status: 200 }
+      );
+    }
 
     if (actorRole !== 'SUPER_ADMIN' && !hasPermission(actorRole, 'MANAGE_STAFF')) {
       return NextResponse.json(

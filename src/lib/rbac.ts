@@ -58,7 +58,11 @@ export const ALL_RBAC_PERMISSIONS: RbacPermission[] = [
 ];
 
 export const CONFIGURABLE_STAFF_ROLES: Exclude<StaffRole, 'SUPER_ADMIN'>[] = [
+  'CEO',
   'ADMIN',
+  'MANAGER',
+  'ACCOUNTANT',
+  'AUDIT',
   'RECEPTIONIST',
   'KITCHEN_BAR_STAFF',
   'HOUSEKEEPING',
@@ -66,7 +70,11 @@ export const CONFIGURABLE_STAFF_ROLES: Exclude<StaffRole, 'SUPER_ADMIN'>[] = [
 
 let runtimeRolePermissions: Record<StaffRole, RbacPermission[]> = {
   SUPER_ADMIN: [...ALL_RBAC_PERMISSIONS],
+  CEO: [...ALL_RBAC_PERMISSIONS],
   ADMIN: [],
+  MANAGER: [],
+  ACCOUNTANT: [],
+  AUDIT: [],
   RECEPTIONIST: [],
   KITCHEN_BAR_STAFF: [],
   HOUSEKEEPING: [],
@@ -78,7 +86,11 @@ export function getRolePermissionsMatrix(): Record<
 > {
   return {
     SUPER_ADMIN: [...ALL_RBAC_PERMISSIONS],
+    CEO: [...runtimeRolePermissions.CEO],
     ADMIN: [...runtimeRolePermissions.ADMIN],
+    MANAGER: [...runtimeRolePermissions.MANAGER],
+    ACCOUNTANT: [...runtimeRolePermissions.ACCOUNTANT],
+    AUDIT: [...runtimeRolePermissions.AUDIT],
     RECEPTIONIST: [...runtimeRolePermissions.RECEPTIONIST],
     KITCHEN_BAR_STAFF: [...runtimeRolePermissions.KITCHEN_BAR_STAFF],
     HOUSEKEEPING: [...runtimeRolePermissions.HOUSEKEEPING],

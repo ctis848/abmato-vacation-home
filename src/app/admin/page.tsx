@@ -388,6 +388,10 @@ const AUDIT_ACTION_FILTERS: string[] = [
 const STAFF_ROLES: StaffRole[] = [
   'RECEPTIONIST',
   'ADMIN',
+  'CEO',
+  'MANAGER',
+  'ACCOUNTANT',
+  'AUDIT',
   'KITCHEN_BAR_STAFF',
   'HOUSEKEEPING',
   'SUPER_ADMIN',
