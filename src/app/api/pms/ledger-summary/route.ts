@@ -1,6 +1,6 @@
 import type { RowDataPacket } from 'mysql2/promise';
-import mysql from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
+import { getMySqlPool } from '@/lib/db';
 
 interface LedgerBookingRow extends RowDataPacket {
   id: number;
@@ -29,35 +29,8 @@ interface HoldStatsRow extends RowDataPacket {
   booked_nights: number | string;
 }
 
-let dbPool: mysql.Pool | null = null;
-
-function getDbPool(): mysql.Pool | null {
-  const host = process.env.DATABASE_HOST;
-  const user = process.env.DATABASE_USER;
-  const password = process.env.DATABASE_PASSWORD;
-  const database = process.env.DATABASE_NAME;
-  if (!host || !user || !database) return null;
-
-  if (!dbPool) {
-    dbPool = mysql.createPool({
-      host,
-      port: Number(process.env.DATABASE_PORT || 3306),
-      user,
-      password,
-      database,
-      waitForConnections: true,
-      connectionLimit: 5,
-      ssl:
-        process.env.DATABASE_SSL === 'true'
-          ? { rejectUnauthorized: false }
-          : undefined,
-    });
-  }
-  return dbPool;
-}
-
 export async function GET(request: NextRequest) {
-  const pool = getDbPool();
+  const pool = getMySqlPool();
   if (!pool) {
     return NextResponse.json(
       { error: 'Database is not configured.' },
