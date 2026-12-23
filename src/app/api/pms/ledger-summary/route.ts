@@ -40,7 +40,10 @@ export async function GET(request: NextRequest) {
 
   const { searchParams } = new URL(request.url);
   const statusFilter = searchParams.get('status')?.trim().toUpperCase() || '';
-  const limit = Math.min(Math.max(Number(searchParams.get('limit') || 50), 1), 200);
+  const limit = Math.min(
+    Math.max(Number(searchParams.get('limit') || 50), 1),
+    200
+  );
 
   try {
     const params: Array<string | number> = [];
@@ -112,7 +115,7 @@ export async function GET(request: NextRequest) {
 
       const expectedBalance =
         status === 'CONFIRMED' || status === 'COMPLETED' ? 0 : snap;
-      const driftMinor = net !== 0 ? net - expectedBalance : 0;
+      const driftMinor = net - expectedBalance;
       if (status !== 'CANCELLED' && driftMinor !== 0) {
         driftedCount += 1;
       }
@@ -181,7 +184,13 @@ export async function GET(request: NextRequest) {
       { status: 200, headers: { 'Cache-Control': 'no-store' } }
     );
   } catch (err) {
-    console.error('[api/pms/ledger-summary] failed:', err);
+    const dbErr = err as { code?: string; errno?: number; sqlMessage?: string };
+    console.error('[api/pms/ledger-summary] failed:', {
+      code: dbErr?.code,
+      errno: dbErr?.errno,
+      sqlMessage: dbErr?.sqlMessage,
+      err,
+    });
     return NextResponse.json(
       { error: 'Failed to load PMS ledger summary.' },
       { status: 500 }
