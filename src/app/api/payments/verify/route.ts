@@ -27,6 +27,10 @@ interface FlutterwaveTxData {
   currency?: string;
   amount?: number;
   payment_type?: string;
+  customer?: {
+    name?: string | null;
+    email?: string | null;
+  } | null;
   meta?: {
     bookingReference?: string | null;
     location?: string | null;
@@ -200,15 +204,16 @@ export async function POST(request: NextRequest) {
       recordPaymentLog({
         id: `PAYLOG-${crypto.randomUUID()}`,
         paymentReference,
-        bookingReference: body.bookingReference ?? tx?.meta?.bookingReference ?? null,
+        bookingReference:
+          body.bookingReference ?? tx?.meta?.bookingReference ?? null,
         source: body.source ?? 'VERIFY_CALLBACK',
         gateway: 'Flutterwave',
         channel: tx?.payment_type ?? null,
         amountNGN: Math.round(expectedAmountNGN ?? 0),
         currency: (tx?.currency ?? 'NGN').toUpperCase(),
         status: 'FAILED',
-        guestName: body.guestName ?? null,
-        guestEmail: body.guestEmail ?? null,
+        guestName: body.guestName ?? tx?.customer?.name ?? null,
+        guestEmail: body.guestEmail ?? tx?.customer?.email ?? null,
         location: body.location ?? tx?.meta?.location ?? null,
         recordedAt: new Date().toISOString(),
       });
@@ -265,6 +270,8 @@ export async function POST(request: NextRequest) {
     const resolvedBookingRef =
       body.bookingReference ?? tx.meta?.bookingReference ?? null;
     const resolvedLocation = body.location ?? tx.meta?.location ?? null;
+    const resolvedGuestName = body.guestName ?? tx.customer?.name ?? null;
+    const resolvedGuestEmail = body.guestEmail ?? tx.customer?.email ?? null;
 
     const settlement = await settleFlutterwavePaymentInMySql({
       paymentReference,
@@ -275,10 +282,12 @@ export async function POST(request: NextRequest) {
       channel: tx.payment_type ?? null,
       gatewayStatus: 'SUCCESS',
       source: 'VERIFY_CALLBACK',
-      guestName: body.guestName ?? null,
-      guestEmail: body.guestEmail ?? null,
+      guestName: resolvedGuestName,
+      guestEmail: resolvedGuestEmail,
       location: resolvedLocation,
     });
+
+    const persisted = settlement.settled || settlement.alreadySettled;
 
     recordPaymentLog({
       id: `PAYLOG-${crypto.randomUUID()}`,
@@ -289,16 +298,43 @@ export async function POST(request: NextRequest) {
       channel: tx.payment_type ?? null,
       amountNGN: Math.round(settledAmountNGN),
       currency: 'NGN',
-      status: 'SUCCESS',
-      guestName: body.guestName ?? null,
-      guestEmail: body.guestEmail ?? null,
+      status: persisted ? 'SUCCESS' : 'FAILED',
+      guestName: resolvedGuestName,
+      guestEmail: resolvedGuestEmail,
       location: resolvedLocation,
       recordedAt: verifiedAt,
     });
 
+    if (!persisted) {
+      console.error('[payments/verify] MySQL settlement failed:', {
+        paymentReference,
+        transactionId: finalTxId,
+        error: settlement.error,
+      });
+
+      return jsonNoStore(
+        {
+          verified: true,
+          persisted: false,
+          liveGateway: true,
+          gateway: 'Flutterwave',
+          paymentReference,
+          transactionId: finalTxId,
+          bookingReference: settlement.bookingReference ?? resolvedBookingRef,
+          bookingStatus: settlement.bookingStatus ?? 'PENDING_PAYMENT',
+          amountNGN: settledAmountNGN,
+          verifiedAt,
+          error: settlement.error || 'Failed to persist booking in MySQL.',
+          settlement,
+        },
+        500
+      );
+    }
+
     return jsonNoStore(
       {
         verified: true,
+        persisted: true,
         liveGateway: true,
         gateway: 'Flutterwave',
         paymentReference,
