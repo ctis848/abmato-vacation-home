@@ -27,7 +27,12 @@ export interface FlutterwaveSettlementResult {
 }
 
 async function resolveValidUnitId(
-  conn: { query: <T extends RowDataPacket[]>(sql: string, params?: unknown[]) => Promise<[T, unknown]> },
+  conn: {
+    query: <T extends RowDataPacket[]>(
+      sql: string,
+      params?: unknown[]
+    ) => Promise<[T, unknown]>;
+  },
   location?: string | null
 ): Promise<string> {
   const candidateIds = ABMATO_PROPERTIES.map((u) => u.id).filter(Boolean);
@@ -49,12 +54,21 @@ async function resolveValidUnitId(
       }
     }
 
-    const [locRows] = await conn.query<RowDataPacket[]>(
-      `SELECT id FROM property_units WHERE LOWER(location) = ? ORDER BY id ASC LIMIT 1`,
-      [locLower]
-    );
-    if (locRows.length > 0 && locRows[0].id) {
-      return String(locRows[0].id);
+    try {
+      const [propRows] = await conn.query<RowDataPacket[]>(
+        `SELECT pu.id
+         FROM property_units pu
+         JOIN properties p ON p.id = pu.property_id
+         WHERE LOWER(p.location) = ?
+         ORDER BY pu.id ASC
+         LIMIT 1`,
+        [locLower]
+      );
+      if (propRows.length > 0 && propRows[0].id) {
+        return String(propRows[0].id);
+      }
+    } catch {
+      // Ignore if properties schema differs and fall back to candidate IDs / first unit
     }
   }
 
