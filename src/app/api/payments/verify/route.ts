@@ -27,6 +27,10 @@ interface FlutterwaveTxData {
   currency?: string;
   amount?: number;
   payment_type?: string;
+  meta?: {
+    bookingReference?: string | null;
+    location?: string | null;
+  } | null;
 }
 
 function jsonNoStore(body: Record<string, unknown>, status: number) {
@@ -119,6 +123,13 @@ export async function POST(request: NextRequest) {
         }
       );
 
+      if (!searchRes.ok) {
+        console.error('[payments/verify] search failed:', {
+          status: searchRes.status,
+          paymentReference,
+        });
+      }
+
       const searchJson = (await searchRes.json().catch(() => null)) as {
         status?: string;
         data?: FlutterwaveTxData[];
@@ -170,6 +181,15 @@ export async function POST(request: NextRequest) {
 
     const tx = data?.data;
     if (!res.ok || data?.status !== 'success' || tx?.status !== 'successful') {
+      console.error('[payments/verify] gateway rejected:', {
+        httpStatus: res.status,
+        apiStatus: data?.status,
+        txStatus: tx?.status,
+        message: data?.message,
+        paymentReference,
+        resolvedTxId,
+      });
+
       const statusCode =
         res.status === 401 || res.status === 403
           ? 502
@@ -180,7 +200,7 @@ export async function POST(request: NextRequest) {
       recordPaymentLog({
         id: `PAYLOG-${crypto.randomUUID()}`,
         paymentReference,
-        bookingReference: body.bookingReference ?? null,
+        bookingReference: body.bookingReference ?? tx?.meta?.bookingReference ?? null,
         source: body.source ?? 'VERIFY_CALLBACK',
         gateway: 'Flutterwave',
         channel: tx?.payment_type ?? null,
@@ -189,7 +209,7 @@ export async function POST(request: NextRequest) {
         status: 'FAILED',
         guestName: body.guestName ?? null,
         guestEmail: body.guestEmail ?? null,
-        location: body.location ?? null,
+        location: body.location ?? tx?.meta?.location ?? null,
         recordedAt: new Date().toISOString(),
       });
 
@@ -242,11 +262,14 @@ export async function POST(request: NextRequest) {
 
     const verifiedAt = new Date().toISOString();
     const logSource = body.source ?? 'VERIFY_CALLBACK';
+    const resolvedBookingRef =
+      body.bookingReference ?? tx.meta?.bookingReference ?? null;
+    const resolvedLocation = body.location ?? tx.meta?.location ?? null;
 
     const settlement = await settleFlutterwavePaymentInMySql({
       paymentReference,
       transactionId: finalTxId,
-      bookingReference: body.bookingReference ?? null,
+      bookingReference: resolvedBookingRef,
       amountNGN: settledAmountNGN,
       currency: 'NGN',
       channel: tx.payment_type ?? null,
@@ -254,13 +277,13 @@ export async function POST(request: NextRequest) {
       source: 'VERIFY_CALLBACK',
       guestName: body.guestName ?? null,
       guestEmail: body.guestEmail ?? null,
-      location: body.location ?? null,
+      location: resolvedLocation,
     });
 
     recordPaymentLog({
       id: `PAYLOG-${crypto.randomUUID()}`,
       paymentReference,
-      bookingReference: settlement.bookingReference ?? body.bookingReference ?? null,
+      bookingReference: settlement.bookingReference ?? resolvedBookingRef,
       source: logSource,
       gateway: 'Flutterwave',
       channel: tx.payment_type ?? null,
@@ -269,7 +292,7 @@ export async function POST(request: NextRequest) {
       status: 'SUCCESS',
       guestName: body.guestName ?? null,
       guestEmail: body.guestEmail ?? null,
-      location: body.location ?? null,
+      location: resolvedLocation,
       recordedAt: verifiedAt,
     });
 
@@ -280,6 +303,8 @@ export async function POST(request: NextRequest) {
         gateway: 'Flutterwave',
         paymentReference,
         transactionId: finalTxId,
+        bookingReference: settlement.bookingReference ?? resolvedBookingRef,
+        bookingStatus: settlement.bookingStatus ?? 'CONFIRMED',
         amountNGN: settledAmountNGN,
         verifiedAt,
         settlement,
@@ -289,6 +314,12 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     const isTimeout =
       err instanceof DOMException && err.name === 'TimeoutError';
+    console.error('[payments/verify] failed:', {
+      paymentReference,
+      transactionId,
+      isTimeout,
+      err,
+    });
     return jsonNoStore(
       {
         verified: false,
