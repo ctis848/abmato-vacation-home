@@ -1,5 +1,7 @@
-import type { RowDataPacket } from 'mysql2/promise';
+import crypto from 'node:crypto';
+import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getMySqlPool } from '@/lib/db';
+import { ABMATO_PROPERTIES } from '@/data/properties';
 
 export interface FlutterwaveSettlementInput {
   paymentReference: string;
@@ -47,7 +49,8 @@ export async function settleFlutterwavePaymentInMySql(
     const providerRef = input.transactionId?.trim() || txRef;
     const status = input.gatewayStatus ?? 'SUCCESS';
     const currency = (input.currency || 'NGN').toUpperCase();
-    const amountMinor = Math.round(Math.max(0, input.amountNGN) * 100);
+    const amountNgnRounded = Math.round(Math.max(0, input.amountNGN));
+    const amountMinor = amountNgnRounded * 100;
 
     let bookingId: number | null = null;
     let bookingReference: string | null =
@@ -106,6 +109,45 @@ export async function settleFlutterwavePaymentInMySql(
       }
     }
 
+    // Backfill a bookings row for verified payments that have no pre-existing hold
+    if (!bookingId && status === 'SUCCESS') {
+      const matchedUnit =
+        ABMATO_PROPERTIES.find(
+          (u) =>
+            input.location &&
+            u.location.toLowerCase() === input.location.trim().toLowerCase()
+        ) ?? ABMATO_PROPERTIES[0];
+
+      bookingReference =
+        bookingReference ||
+        `ABM-${new Date().getFullYear()}-${crypto.randomInt(100000, 999999)}`;
+
+      const [insBooking] = await conn.execute<ResultSetHeader>(
+        `INSERT INTO bookings (
+           booking_reference, unit_id, guest_full_name, guest_email, guest_phone,
+           guest_country, check_in, check_out, nights, guests,
+           nightly_subtotal_ngn, cleaning_fee_ngn, service_fee_ngn, tax_ngn,
+           total_amount_ngn, display_currency, status
+         ) VALUES (
+           ?, ?, ?, ?, '', 'Nigeria',
+           CURDATE(), DATE_ADD(CURDATE(), INTERVAL 1 DAY), 1, 1,
+           ?, 0, 0, 0, ?, ?, 'CONFIRMED'
+         )`,
+        [
+          bookingReference,
+          matchedUnit?.id ?? 'abmato-rm-101',
+          input.guestName?.trim() || 'Flutterwave Guest',
+          input.guestEmail?.trim().toLowerCase() || 'guest@abmatos.com',
+          amountNgnRounded,
+          amountNgnRounded,
+          currency,
+        ]
+      );
+
+      bookingId = Number(insBooking.insertId);
+      currentBookingStatus = 'CONFIRMED';
+    }
+
     let ledgerInserted = false;
     let alreadySettled = false;
 
@@ -157,24 +199,32 @@ export async function settleFlutterwavePaymentInMySql(
             : status;
         await conn.execute(
           `UPDATE payment_transactions
-           SET gateway = 'Flutterwave',
+           SET booking_id = COALESCE(?, booking_id),
+               gateway = 'Flutterwave',
                currency = ?,
                amount_ngn = ?,
-               gateway_status = ?
+               gateway_status = ?,
+               paid_at = COALESCE(paid_at, NOW())
            WHERE id = ?`,
-          [currency, Math.round(input.amountNGN), nextGatewayStatus, existingTx[0].id]
+          [
+            bookingId,
+            currency,
+            amountNgnRounded,
+            nextGatewayStatus,
+            existingTx[0].id,
+          ]
         );
       } else {
         await conn.execute(
           `INSERT INTO payment_transactions (
              booking_id, payment_reference, gateway, currency,
-             amount_ngn, charged_amount, gateway_status
-           ) VALUES (?, ?, 'Flutterwave', ?, ?, ?, ?)`,
+             amount_ngn, charged_amount, gateway_status, paid_at
+           ) VALUES (?, ?, 'Flutterwave', ?, ?, ?, ?, NOW())`,
           [
             bookingId,
             txRef,
             currency,
-            Math.round(input.amountNGN),
+            amountNgnRounded,
             input.amountNGN,
             status,
           ]
@@ -212,7 +262,7 @@ export async function settleFlutterwavePaymentInMySql(
               bookingReference,
               paymentReference: txRef,
               transactionId: providerRef,
-              amountNGN: Math.round(input.amountNGN),
+              amountNGN: amountNgnRounded,
               currency,
               source: input.source,
             }),
@@ -228,7 +278,9 @@ export async function settleFlutterwavePaymentInMySql(
       bookingReference,
       bookingStatus: currentBookingStatus,
       ledgerInserted,
-      error: bookingId ? undefined : 'No matching booking row found for settlement.',
+      error: bookingId
+        ? undefined
+        : 'No matching booking row found for settlement.',
     };
   } catch (err) {
     try {
