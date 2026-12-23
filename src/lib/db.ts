@@ -88,6 +88,11 @@ export function getMySqlPool(): Pool | null {
     return globalThis.__abmatoMySqlPool;
   }
 
+  const previousPool = globalThis.__abmatoMySqlPool;
+  if (previousPool) {
+    void previousPool.end().catch(() => {});
+  }
+
   const pool = mysql.createPool({
     ...(config.socketPath
       ? { socketPath: config.socketPath }
@@ -103,6 +108,11 @@ export function getMySqlPool(): Pool | null {
     queueLimit: 0,
     enableKeepAlive: true,
     keepAliveInitialDelay: 10000,
+  });
+
+  const rawPool = (pool as unknown as { pool?: { on?: (event: string, fn: (err: unknown) => void) => void } }).pool;
+  rawPool?.on?.('error', (err) => {
+    console.error('[db] MySQL pool error:', err);
   });
 
   globalThis.__abmatoMySqlPool = pool;
