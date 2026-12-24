@@ -750,8 +750,8 @@ export async function PATCH(
   } catch (err) {
     console.error('[bookings/[reference]] PATCH failed:', err);
     return NextResponse.json(
-      { error: 'Invalid booking status update payload.' },
-      { status: 400 }
-    );
+    { error: 'Invalid booking status update payload.' },
+    { status: 400 }
+  );
   }
 }
