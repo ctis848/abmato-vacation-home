@@ -287,7 +287,7 @@ const ADMIN_PAGE_DEFINITIONS: Array<{
   {
     id: 'bookings',
     title: 'Reservations & Payment Ledger',
-    subtitle: 'Review bookings, manage check-in/check-out status, and open guest folios.',
+    subtitle: 'Click any room reservation row to auto-load confirmation details, check in/out, and open folios.',
     permission: 'TAB_BOOKINGS',
   },
   {
@@ -405,7 +405,11 @@ function normalizeToken(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = FETCH_TIMEOUT_MS
+) {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -480,6 +484,8 @@ export default function AdminBookingsPage() {
   const [paymentStatusFilter, setPaymentStatusFilter] = useState<'All' | PaymentLogStatus>('All');
   const [bookingStatusFilter, setBookingStatusFilter] = useState<'All' | ReservationLifecycleStatus>('All');
   const [bookingActionMsg, setBookingActionMsg] = useState<string | null>(null);
+  const [bookingActionError, setBookingActionError] = useState<string | null>(null);
+  const [bookingBusyRef, setBookingBusyRef] = useState<string | null>(null);
   const [billServiceToStay, setBillServiceToStay] = useState<boolean>(true);
   const [folioCopiedMsg, setFolioCopiedMsg] = useState<string | null>(null);
 
@@ -532,6 +538,7 @@ export default function AdminBookingsPage() {
   const [gatewayFilter, setGatewayFilter] = useState<'All' | PaymentGateway>('All');
   const [locationFilter, setLocationFilter] = useState<'All' | LocationName>('All');
   const [selectedBooking, setSelectedBooking] = useState<BookingRecord | null>(null);
+  const [ledgerConfirmationBooking, setLedgerConfirmationBooking] = useState<BookingRecord | null>(null);
 
   const [sessionChecked, setSessionChecked] = useState<boolean>(false);
   const [activeStaff, setActiveStaff] = useState<StaffUser | null>(null);
@@ -744,6 +751,7 @@ export default function AdminBookingsPage() {
         }
         setActiveStaff(null);
         setSelectedBooking(null);
+        setLedgerConfirmationBooking(null);
       } catch {
         setActiveStaff(null);
       } finally {
@@ -769,7 +777,11 @@ export default function AdminBookingsPage() {
         setIsLoading(false);
         return;
       }
-      setBookings(Array.isArray(data.bookings) ? data.bookings : []);
+      const list: BookingRecord[] = Array.isArray(data.bookings) ? data.bookings : [];
+      setBookings(list);
+      if (list.length > 0) {
+        setLedgerConfirmationBooking((prev) => prev ?? list[0]);
+      }
       setIsLoading(false);
     } catch {
       setErrorMsg('Unable to reach /api/bookings.');
@@ -1023,7 +1035,6 @@ export default function AdminBookingsPage() {
     loadTabData(effectivePage, true);
   }, [loadUnits, loadStaffUsers, loadTabData, effectivePage]);
 
-  // Fast initial core load (3 calls instead of 9)
   useEffect(() => {
     if (!activeStaff) return;
     loadedTabsRef.current.clear();
@@ -1071,6 +1082,26 @@ export default function AdminBookingsPage() {
       originY: folioOffset.y,
     };
   };
+
+  const handlePickLedgerBooking = useCallback(async (booking: BookingRecord) => {
+    setLedgerConfirmationBooking(booking);
+    const ref = booking.bookingReference || booking.paymentReference;
+    if (!ref) return;
+    try {
+      const res = await fetchWithTimeout(
+        `/api/bookings?reference=${encodeURIComponent(ref)}`,
+        { cache: 'no-store' }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data.booking) {
+          setLedgerConfirmationBooking(data.booking as BookingRecord);
+        }
+      }
+    } catch {
+      // Keep optimistic row selection
+    }
+  }, []);
 
   const handleStaffLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1151,6 +1182,7 @@ export default function AdminBookingsPage() {
     }
     setActiveStaff(null);
     setSelectedBooking(null);
+    setLedgerConfirmationBooking(null);
     clearStaffSession();
   };
 
@@ -1496,6 +1528,10 @@ export default function AdminBookingsPage() {
     bookingReference: string,
     nextStatus: ReservationLifecycleStatus
   ) => {
+    setBookingActionMsg(null);
+    setBookingActionError(null);
+    setBookingBusyRef(bookingReference);
+
     const apiAction =
       nextStatus === 'CANCELLED'
         ? 'CANCEL'
@@ -1503,22 +1539,57 @@ export default function AdminBookingsPage() {
         ? 'COMPLETE'
         : nextStatus === 'CONFIRMED'
         ? 'CONFIRM'
+        : nextStatus === 'CHECKED_IN'
+        ? 'CHECK_IN'
         : undefined;
+
     try {
-      await fetchWithTimeout(`/api/bookings/${encodeURIComponent(bookingReference)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(apiAction ? { action: apiAction } : { status: nextStatus }),
-      });
+      const res = await fetchWithTimeout(
+        `/api/bookings/${encodeURIComponent(bookingReference)}`,
+        {
+          method: 'PATCH',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            apiAction ? { action: apiAction } : { status: nextStatus }
+          ),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setBookingActionError(
+          data.error || `Failed to update ${bookingReference} (${res.status}).`
+        );
+        return;
+      }
+
+      const persistedStatus: ReservationLifecycleStatus =
+        data.booking?.status ?? data.status ?? nextStatus;
+
+      setBookings((prev) =>
+        prev.map((b) =>
+          b.bookingReference === bookingReference
+            ? { ...b, status: persistedStatus }
+            : b
+        )
+      );
+      setLedgerConfirmationBooking((prev) =>
+        prev && prev.bookingReference === bookingReference
+          ? { ...prev, status: persistedStatus }
+          : prev
+      );
+      setBookingActionMsg(
+        data.alreadyCheckedIn
+          ? `${bookingReference} is already checked in.`
+          : `Updated ${bookingReference} to ${persistedStatus}.`
+      );
     } catch {
-      // Optimistic UI update
+      setBookingActionError(
+        `Network error updating ${bookingReference}. Nothing was saved.`
+      );
+    } finally {
+      setBookingBusyRef(null);
     }
-    setBookings((prev) =>
-      prev.map((b) =>
-        b.bookingReference === bookingReference ? { ...b, status: nextStatus } : b
-      )
-    );
-    setBookingActionMsg(`Updated ${bookingReference} to ${nextStatus}.`);
   };
 
   const handleSelectConfigRole = (role: Exclude<StaffRole, 'SUPER_ADMIN'>) => {
@@ -1572,11 +1643,24 @@ export default function AdminBookingsPage() {
       if (bookingStatusFilter !== 'All' && item.status !== bookingStatusFilter) return false;
       if (searchTerm.trim()) {
         const q = searchTerm.trim().toLowerCase();
-        return `${item.bookingReference} ${item.guest.fullName} ${item.unit.name}`.toLowerCase().includes(q);
+        return `${item.bookingReference} ${item.paymentReference} ${item.guest.fullName} ${item.guest.email} ${item.unit.name} ${item.unit.unitCode}`
+          .toLowerCase()
+          .includes(q);
       }
       return true;
     });
   }, [bookings, gatewayFilter, effectiveLocationFilter, bookingStatusFilter, searchTerm]);
+
+  const activeLedgerBooking = useMemo(() => {
+    if (ledgerConfirmationBooking) {
+      return (
+        filteredBookings.find(
+          (b) => b.bookingReference === ledgerConfirmationBooking.bookingReference
+        ) ?? ledgerConfirmationBooking
+      );
+    }
+    return filteredBookings[0] ?? null;
+  }, [ledgerConfirmationBooking, filteredBookings]);
 
   const filteredPaymentLogs = useMemo(
     () =>
@@ -1851,7 +1935,10 @@ export default function AdminBookingsPage() {
         bookingCount={bookings.length}
         onOpenBookingsModal={() => {
           setActivePage('bookings');
-          if (filteredBookings.length > 0) setSelectedBooking(filteredBookings[0]);
+          if (filteredBookings.length > 0) {
+            setSelectedBooking(filteredBookings[0]);
+            setLedgerConfirmationBooking(filteredBookings[0]);
+          }
         }}
       />
 
@@ -1929,7 +2016,7 @@ export default function AdminBookingsPage() {
           </div>
 
           <div className="bg-white border rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-            <input type="text" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} placeholder="Search ref, guest, unit, SKU..." className="border rounded px-3 py-1.5 text-sm flex-1 min-w-[200px]" />
+            <input type="text" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} placeholder="Search ref, guest, email, room code..." className="border rounded px-3 py-1.5 text-sm flex-1 min-w-[200px]" />
             <div className="flex flex-wrap gap-1.5">
               {(hasAllLocationAccess ? LOCATION_FILTERS : allowedBranchLocations).map((loc) => (
                 <button
@@ -2109,7 +2196,7 @@ export default function AdminBookingsPage() {
           )}
 
           {effectivePage === 'bookings' && (
-            <div className="space-y-3">
+            <div className="space-y-4">
               <div className="flex flex-wrap gap-2">
                 {BOOKING_STATUS_FILTERS.map((st) => (
                   <button key={st} type="button" onClick={() => setBookingStatusFilter(st)} className={`px-3 py-1 rounded text-xs font-semibold cursor-pointer ${bookingStatusFilter === st ? 'bg-[#19191a] text-white' : 'bg-white border'}`}>
@@ -2122,29 +2209,107 @@ export default function AdminBookingsPage() {
                   </button>
                 ))}
               </div>
-              {bookingActionMsg ? <p className="text-xs font-semibold text-emerald-800 bg-emerald-50 p-2.5 rounded">{bookingActionMsg}</p> : null}
+              {bookingActionError ? <p className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 p-2.5 rounded">{bookingActionError}</p> : null}
+              {bookingActionMsg ? <p className="text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 p-2.5 rounded">{bookingActionMsg}</p> : null}
               {errorMsg ? <p className="text-xs text-red-700">{errorMsg}</p> : null}
-              <div className="bg-white border rounded-xl overflow-x-auto">
-                <table className="w-full text-left text-sm">
-                  <thead className="bg-stone-100 text-xs uppercase">
-                    <tr><th className="py-3 px-4">Ref</th><th className="py-3 px-4">Guest</th><th className="py-3 px-4">Unit</th><th className="py-3 px-4">Status</th><th className="py-3 px-4 text-right">Actions</th></tr>
-                  </thead>
-                  <tbody className="divide-y">
-                    {filteredBookings.map((b) => (
-                      <tr key={b.bookingReference}>
-                        <td className="py-3 px-4 font-mono text-xs font-bold">{b.bookingReference}</td>
-                        <td className="py-3 px-4">{b.guest.fullName}</td>
-                        <td className="py-3 px-4">{b.unit.name} ({b.unit.location})</td>
-                        <td className="py-3 px-4 text-xs font-bold">{b.status}</td>
-                        <td className="py-3 px-4 text-right space-x-2">
-                          <button type="button" onClick={() => setSelectedBooking(b)} className="text-xs font-semibold text-[#dfa974] cursor-pointer">Folio</button>
-                          <button type="button" onClick={() => void handleReservationLifecycleAction(b.bookingReference, 'CHECKED_IN')} className="text-xs font-semibold text-sky-700 cursor-pointer">Check In</button>
-                          <button type="button" onClick={() => void handleReservationLifecycleAction(b.bookingReference, 'COMPLETED')} className="text-xs font-semibold text-emerald-700 cursor-pointer">Check Out</button>
-                        </td>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div className="lg:col-span-8 bg-white border rounded-xl overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-stone-100 text-xs uppercase">
+                      <tr>
+                        <th className="py-3 px-4">Ref</th>
+                        <th className="py-3 px-4">Guest</th>
+                        <th className="py-3 px-4">Room</th>
+                        <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y">
+                      {filteredBookings.map((b) => {
+                        const isPicked = activeLedgerBooking?.bookingReference === b.bookingReference;
+                        const isBusy = bookingBusyRef === b.bookingReference;
+                        const isCheckedIn = b.status === 'CHECKED_IN';
+                        const isFinal = b.status === 'COMPLETED' || b.status === 'CANCELLED';
+                        return (
+                          <tr
+                            key={b.bookingReference}
+                            onClick={() => void handlePickLedgerBooking(b)}
+                            className={`cursor-pointer transition ${
+                              isPicked ? 'bg-amber-50' : 'hover:bg-stone-50'
+                            }`}
+                          >
+                            <td className="py-3 px-4 font-mono text-xs font-bold">{b.bookingReference}</td>
+                            <td className="py-3 px-4">{b.guest.fullName}</td>
+                            <td className="py-3 px-4">{b.unit.name} ({b.unit.unitCode} · {b.unit.location})</td>
+                            <td className="py-3 px-4 text-xs font-bold">{b.status}</td>
+                            <td
+                              className="py-3 px-4 text-right space-x-2"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button type="button" onClick={() => setSelectedBooking(b)} className="text-xs font-semibold text-[#dfa974] cursor-pointer">Folio</button>
+                              <button
+                                type="button"
+                                disabled={isBusy || isCheckedIn || isFinal}
+                                onClick={() => void handleReservationLifecycleAction(b.bookingReference, 'CHECKED_IN')}
+                                className="text-xs font-semibold text-sky-700 disabled:text-stone-400 cursor-pointer disabled:cursor-not-allowed"
+                              >
+                                {isCheckedIn ? 'Checked In' : 'Check In'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy || b.status === 'COMPLETED'}
+                                onClick={() => void handleReservationLifecycleAction(b.bookingReference, 'COMPLETED')}
+                                className="text-xs font-semibold text-emerald-700 disabled:text-stone-400 cursor-pointer disabled:cursor-not-allowed"
+                              >
+                                Check Out
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="lg:col-span-4 bg-white border rounded-xl p-5 space-y-3">
+                  <p className="text-xs uppercase tracking-[0.15em] text-[#dfa974] font-bold">
+                    Auto-Loaded Confirmation
+                  </p>
+                  {activeLedgerBooking ? (
+                    <dl className="space-y-2 text-sm">
+                      <div>
+                        <dt className="text-xs text-stone-500">Booking Reference</dt>
+                        <dd className="font-mono text-xs font-bold">{activeLedgerBooking.bookingReference}</dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-stone-500">Payment Reference</dt>
+                        <dd className="font-mono text-xs break-all">{activeLedgerBooking.paymentReference}</dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-stone-500">Picked Room</dt>
+                        <dd className="font-semibold">
+                          {activeLedgerBooking.unit.name} ({activeLedgerBooking.unit.unitCode})
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-stone-500">Guest / Payer</dt>
+                        <dd>
+                          {activeLedgerBooking.guest.fullName} ({activeLedgerBooking.guest.email})
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-xs text-stone-500">Amount &amp; Status</dt>
+                        <dd className="font-bold">
+                          {formatMoneyFromNGN(activeLedgerBooking.quote.totalAmountNGN, currency)} &bull;{' '}
+                          {activeLedgerBooking.status}
+                        </dd>
+                      </div>
+                    </dl>
+                  ) : (
+                    <p className="text-xs text-stone-500">Click any reservation row to load confirmation details.</p>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -2162,12 +2327,27 @@ export default function AdminBookingsPage() {
               <div className="bg-white border rounded-xl overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead className="bg-stone-100 text-xs uppercase">
-                    <tr><th className="py-3 px-4">Ref</th><th className="py-3 px-4">Source</th><th className="py-3 px-4">Status</th><th className="py-3 px-4 text-right">Amount</th></tr>
+                    <tr>
+                      <th className="py-3 px-4">Ref</th>
+                      <th className="py-3 px-4">Payer</th>
+                      <th className="py-3 px-4">Location / Booking</th>
+                      <th className="py-3 px-4">Source</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4 text-right">Amount</th>
+                    </tr>
                   </thead>
                   <tbody className="divide-y">
                     {filteredPaymentLogs.map((p) => (
                       <tr key={p.id}>
-                        <td className="py-3 px-4 font-mono text-xs">{p.paymentReference}</td>
+                        <td className="py-3 px-4 font-mono text-xs break-all">{p.paymentReference}</td>
+                        <td className="py-3 px-4 text-xs">
+                          <p className="font-semibold">{p.guestName || 'Guest'}</p>
+                          <p className="text-stone-500">{p.guestEmail || '—'}</p>
+                        </td>
+                        <td className="py-3 px-4 text-xs">
+                          <p>{p.location || '—'}</p>
+                          <p className="font-mono text-stone-500">{p.bookingReference || '—'}</p>
+                        </td>
                         <td className="py-3 px-4 text-xs">{p.source}</td>
                         <td className="py-3 px-4 text-xs font-bold">{p.status}</td>
                         <td className="py-3 px-4 text-right font-bold">{formatMoneyFromNGN(p.amountNGN, currency)}</td>

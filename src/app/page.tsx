@@ -49,6 +49,7 @@ const BLOCKING_BOOKING_STATUSES = new Set([
   'CONFIRMED',
   'CHECKED_IN',
   'PENDING_HOLD',
+  'PENDING_PAYMENT',
 ]);
 
 const SINGLE_ROOM_CODES = new Set(['ABM-OGB-03', 'ABM-OGB-07', 'ABM-OGB-08']);
@@ -227,17 +228,15 @@ function writeSessionConfirmedBookings(records: BookingRecord[]): void {
 }
 
 function mergeBookingsByReference(
-  primary: BookingRecord[],
-  secondary: BookingRecord[]
+  authoritative: BookingRecord[],
+  fallback: BookingRecord[]
 ): BookingRecord[] {
   const map = new Map<string, BookingRecord>();
-  for (const b of secondary) {
+  for (const b of fallback) {
     map.set(b.bookingReference.toUpperCase(), b);
   }
-  for (const b of primary) {
-    const key = b.bookingReference.toUpperCase();
-    const prev = map.get(key);
-    map.set(key, prev ? { ...prev, ...b } : b);
+  for (const b of authoritative) {
+    map.set(b.bookingReference.toUpperCase(), b);
   }
   return Array.from(map.values()).sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt)
@@ -253,6 +252,7 @@ function bookingStatusBadgeClass(status: string): string {
     case 'COMPLETED':
       return 'bg-stone-200 text-stone-800';
     case 'PENDING_HOLD':
+    case 'PENDING_PAYMENT':
       return 'bg-amber-100 text-amber-900';
     case 'CANCELLED':
       return 'bg-rose-100 text-rose-800';
@@ -281,6 +281,7 @@ export default function HomePage() {
   );
   const [checkInActionRef, setCheckInActionRef] = useState<string | null>(null);
   const [checkInNotice, setCheckInNotice] = useState<string | null>(null);
+  const [checkInError, setCheckInError] = useState<string | null>(null);
   const [callbackBanner, setCallbackBanner] =
     useState<CallbackBannerState | null>(null);
   const [isVerifyingCallback, setIsVerifyingCallback] =
@@ -550,7 +551,6 @@ export default function HomePage() {
     [refreshBookings]
   );
 
-  // Cloudbeds-style return handler: verify server-side, clean URL, hydrate from DB
   useEffect(() => {
     if (typeof window === 'undefined' || callbackHandledRef.current) {
       return;
@@ -934,38 +934,55 @@ export default function HomePage() {
 
   const handleGuestOnlineCheckIn = async (booking: BookingRecord) => {
     setCheckInNotice(null);
+    setCheckInError(null);
     setCheckInActionRef(booking.bookingReference);
 
     try {
-      await fetch(
+      const res = await fetch(
         `/api/bookings/${encodeURIComponent(booking.bookingReference)}`,
         {
           method: 'PATCH',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            action: 'CHECK_IN',
             status: 'CHECKED_IN',
             checkInSource: 'GUEST_ONLINE',
           }),
         }
       );
-    } catch {
-      // Proceed with session update if offline / fallback store
-    }
 
-    setBookings((prev) => {
-      const updated: BookingRecord[] = prev.map((item) =>
-        item.bookingReference === booking.bookingReference
-          ? { ...item, status: 'CHECKED_IN' }
-          : item
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setCheckInError(
+          data?.error ||
+            `Could not complete check-in for ${booking.bookingReference} (${res.status}).`
+        );
+        return;
+      }
+
+      const persistedRecord: BookingRecord = data?.booking
+        ? (data.booking as BookingRecord)
+        : { ...booking, status: 'CHECKED_IN' };
+
+      setBookings((prev) => {
+        const updated = mergeBookingsByReference([persistedRecord], prev);
+        writeSessionConfirmedBookings(updated);
+        return updated;
+      });
+
+      setCheckInNotice(
+        data?.alreadyCheckedIn
+          ? `${booking.unit.name} (${booking.bookingReference}) is already checked in.`
+          : `Checked in online for ${booking.unit.name} (${booking.bookingReference}). This room is now locked against duplicate bookings.`
       );
-      writeSessionConfirmedBookings(updated);
-      return updated;
-    });
-
-    setCheckInNotice(
-      `Checked in online for ${booking.unit.name} (${booking.bookingReference}). This room is now locked against duplicate bookings.`
-    );
-    setCheckInActionRef(null);
+    } catch {
+      setCheckInError(
+        `Network error while checking in ${booking.bookingReference}. Please try again.`
+      );
+    } finally {
+      setCheckInActionRef(null);
+    }
   };
 
   const handleProceedToBooking = (unit: PropertyUnit) => {
@@ -993,6 +1010,7 @@ export default function HomePage() {
         bookingCount={bookings.length}
         onOpenBookingsModal={() => {
           setCheckInNotice(null);
+          setCheckInError(null);
           setLookupMessage(null);
           void refreshBookings();
           setBookingsModalOpen(true);
@@ -1074,6 +1092,7 @@ export default function HomePage() {
                 type="button"
                 onClick={() => {
                   setCheckInNotice(null);
+                  setCheckInError(null);
                   setLookupMessage(null);
                   void refreshBookings();
                   setBookingsModalOpen(true);
@@ -1797,6 +1816,12 @@ export default function HomePage() {
                 <p className="text-xs text-stone-600 bg-stone-100 rounded px-3 py-2">
                   {lookupMessage}
                 </p>
+              )}
+
+              {checkInError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-900 rounded-lg p-3 text-xs font-semibold">
+                  {checkInError}
+                </div>
               )}
 
               {checkInNotice && (
