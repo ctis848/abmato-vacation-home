@@ -268,18 +268,23 @@ export async function GET(request: NextRequest) {
 
   if (reference) {
     const refLower = reference.toLowerCase();
-    const match = allBookings.find(
+    const matches = allBookings.filter(
       (b) =>
         b.bookingReference.toLowerCase() === refLower ||
-        b.paymentReference.toLowerCase() === refLower
+        b.paymentReference.toLowerCase() === refLower ||
+        b.unit.unitCode.toLowerCase() === refLower ||
+        b.unit.id.toLowerCase() === refLower
     );
-    if (!match) {
+    if (matches.length === 0) {
       return NextResponse.json(
         { error: `No booking found for reference ${reference}.`, dbError },
         { status: 404 }
       );
     }
-    return NextResponse.json({ booking: match, dbError }, { status: 200 });
+    return NextResponse.json(
+      { booking: matches[0], bookings: matches, dbError },
+      { status: 200 }
+    );
   }
 
   if (email) {
@@ -386,7 +391,7 @@ export async function POST(request: NextRequest) {
       `${gateway.toUpperCase()}-TX-${randomSuffix}`;
 
     const initialStatus: BookingLifecycleStatus =
-      bookingSource === 'WALK_IN' ? 'CONFIRMED' : 'PENDING_HOLD';
+      bookingSource === 'WALK_IN' ? 'CONFIRMED' : 'PENDING_PAYMENT';
 
     const pool = getMySqlPool();
     if (!pool) {
@@ -652,7 +657,11 @@ export async function POST(request: NextRequest) {
         ]
       );
 
-      const extraCharges: Array<{ type: 'ADDON_CHARGE' | 'TAX'; desc: string; ngn: number }> = [
+      const extraCharges: Array<{
+        type: 'ADDON_CHARGE' | 'TAX';
+        desc: string;
+        ngn: number;
+      }> = [
         { type: 'ADDON_CHARGE', desc: 'Cleaning fee', ngn: quote.cleaningFeeNGN },
         { type: 'ADDON_CHARGE', desc: 'Service fee', ngn: quote.serviceFeeNGN },
         { type: 'TAX', desc: 'Stay tax', ngn: quote.taxNGN },
@@ -710,7 +719,8 @@ export async function POST(request: NextRequest) {
             ? 'Walk-in reservation confirmed and payment recorded.'
             : 'Reservation hold created; awaiting payment settlement.',
         persistedToDatabase: true,
-        holdExpiresInMinutes: initialStatus === 'PENDING_HOLD' ? HOLD_MINUTES : 0,
+        holdExpiresInMinutes:
+          initialStatus === 'PENDING_PAYMENT' ? HOLD_MINUTES : 0,
         booking: record,
       };
 
