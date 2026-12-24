@@ -51,11 +51,11 @@ interface BookingRow extends RowDataPacket {
 const ALLOWED_STATUSES: BookingStatus[] = [
   'PENDING_PAYMENT',
   'CONFIRMED',
+  'CHECKED_IN',
   'CANCELLED',
   'COMPLETED',
 ];
 
-// Shared runtime booking map synced via helper
 const bookingStore = new Map<string, BookingRecord>();
 
 let dbPool: mysql.Pool | null = null;
@@ -89,7 +89,12 @@ function normalizeStatus(raw: string | null | undefined): BookingStatus {
   if (raw === 'PENDING_HOLD' || raw === 'PENDING_PAYMENT') {
     return 'PENDING_PAYMENT';
   }
-  if (raw === 'CONFIRMED' || raw === 'CANCELLED' || raw === 'COMPLETED') {
+  if (
+    raw === 'CONFIRMED' ||
+    raw === 'CHECKED_IN' ||
+    raw === 'CANCELLED' ||
+    raw === 'COMPLETED'
+  ) {
     return raw;
   }
   return 'CONFIRMED';
@@ -140,12 +145,10 @@ async function tryPersistChargeToMySql(
   charge: GuestBillCharge
 ): Promise<boolean> {
   const pool = getDbPool();
-  const runWith = async (
-    exec: {
-      query: mysql.Pool['query'];
-      execute: mysql.Pool['execute'];
-    }
-  ) => {
+  const runWith = async (exec: {
+    query: mysql.Pool['query'];
+    execute: mysql.Pool['execute'];
+  }) => {
     await exec.execute(
       `INSERT INTO guest_bill_charges (
         booking_reference, request_id, department, items_summary,
@@ -359,20 +362,72 @@ async function tryLoadBookingFromMySql(
   }
 }
 
+interface TransitionResult {
+  updated: boolean;
+  found: boolean;
+  alreadyCheckedIn: boolean;
+  conflictError?: string;
+  status: BookingStatus;
+}
+
 async function updateBookingStatusTransactionalInMySql(
   reference: string,
   nextStatus: BookingStatus
-): Promise<{ updated: boolean; found: boolean }> {
+): Promise<TransitionResult> {
   const pool = getDbPool();
   if (!pool) {
     const conn = await createMySqlConnection();
-    if (!conn) return { updated: false, found: false };
+    if (!conn) {
+      return {
+        updated: false,
+        found: false,
+        alreadyCheckedIn: false,
+        status: nextStatus,
+      };
+    }
     try {
-      const [res] = await conn.execute<ResultSetHeader>(
+      const [rows] = await conn.execute<RowDataPacket[]>(
+        `SELECT status FROM bookings WHERE booking_reference = ? LIMIT 1`,
+        [reference]
+      );
+      if (!Array.isArray(rows) || rows.length === 0) {
+        return {
+          updated: false,
+          found: false,
+          alreadyCheckedIn: false,
+          status: nextStatus,
+        };
+      }
+      const currentStatus = normalizeStatus(String(rows[0].status ?? ''));
+      if (nextStatus === 'CHECKED_IN') {
+        if (currentStatus === 'CHECKED_IN') {
+          return {
+            updated: false,
+            found: true,
+            alreadyCheckedIn: true,
+            status: 'CHECKED_IN',
+          };
+        }
+        if (currentStatus === 'CANCELLED' || currentStatus === 'COMPLETED') {
+          return {
+            updated: false,
+            found: true,
+            alreadyCheckedIn: false,
+            conflictError: `Cannot check in a ${currentStatus} booking.`,
+            status: currentStatus,
+          };
+        }
+      }
+      await conn.execute<ResultSetHeader>(
         `UPDATE bookings SET status = ? WHERE booking_reference = ?`,
         [nextStatus, reference]
       );
-      return { updated: true, found: res.affectedRows > 0 };
+      return {
+        updated: true,
+        found: true,
+        alreadyCheckedIn: false,
+        status: nextStatus,
+      };
     } finally {
       await conn.end();
     }
@@ -388,17 +443,57 @@ async function updateBookingStatusTransactionalInMySql(
     );
     if (!Array.isArray(rows) || rows.length === 0) {
       await conn.rollback();
-      return { updated: false, found: false };
+      return {
+        updated: false,
+        found: false,
+        alreadyCheckedIn: false,
+        status: nextStatus,
+      };
     }
 
     const bookingId = Number(rows[0].id);
+    const currentStatus = normalizeStatus(String(rows[0].status ?? ''));
+
+    if (nextStatus === 'CHECKED_IN') {
+      if (currentStatus === 'CHECKED_IN') {
+        await conn.commit();
+        return {
+          updated: false,
+          found: true,
+          alreadyCheckedIn: true,
+          status: 'CHECKED_IN',
+        };
+      }
+      if (currentStatus === 'CANCELLED' || currentStatus === 'COMPLETED') {
+        await conn.rollback();
+        return {
+          updated: false,
+          found: true,
+          alreadyCheckedIn: false,
+          conflictError: `Cannot check in a ${currentStatus} booking.`,
+          status: currentStatus,
+        };
+      }
+    }
 
     await conn.execute<ResultSetHeader>(
       `UPDATE bookings SET status = ? WHERE id = ?`,
       [nextStatus, bookingId]
     );
 
-    if (nextStatus === 'CANCELLED') {
+    if (nextStatus === 'CHECKED_IN') {
+      await conn.execute<ResultSetHeader>(
+        `UPDATE inventory_calendar
+         SET state = 'BOOKED', expires_at = NULL
+         WHERE booking_id = ?`,
+        [bookingId]
+      );
+      await conn.execute<ResultSetHeader>(
+        `INSERT INTO outbox_events (event_type, aggregate_type, aggregate_id, payload_json)
+         VALUES ('BOOKING_CHECKED_IN', 'BOOKING', ?, CAST(? AS JSON))`,
+        [String(bookingId), JSON.stringify({ bookingReference: reference })]
+      );
+    } else if (nextStatus === 'CANCELLED') {
       await conn.execute<ResultSetHeader>(
         `UPDATE inventory_calendar
          SET state = 'AVAILABLE', booking_id = NULL, hold_token = NULL, expires_at = NULL
@@ -431,7 +526,12 @@ async function updateBookingStatusTransactionalInMySql(
     }
 
     await conn.commit();
-    return { updated: true, found: true };
+    return {
+      updated: true,
+      found: true,
+      alreadyCheckedIn: false,
+      status: nextStatus,
+    };
   } catch (err) {
     try {
       await conn.rollback();
@@ -442,7 +542,12 @@ async function updateBookingStatusTransactionalInMySql(
       '[bookings/[reference]] updateBookingStatusTransactionalInMySql failed:',
       err
     );
-    return { updated: false, found: false };
+    return {
+      updated: false,
+      found: false,
+      alreadyCheckedIn: false,
+      status: nextStatus,
+    };
   } finally {
     conn.release();
   }
@@ -517,7 +622,7 @@ export async function PATCH(
     const { reference } = await context.params;
     const cleanRef = reference?.trim().toUpperCase();
     const body = (await request.json()) as {
-      action?: 'CANCEL' | 'COMPLETE' | 'CONFIRM';
+      action?: 'CANCEL' | 'COMPLETE' | 'CONFIRM' | 'CHECK_IN';
       status?: BookingStatus;
     };
 
@@ -535,6 +640,7 @@ export async function PATCH(
     if (body.action === 'CANCEL') nextStatus = 'CANCELLED';
     else if (body.action === 'COMPLETE') nextStatus = 'COMPLETED';
     else if (body.action === 'CONFIRM') nextStatus = 'CONFIRMED';
+    else if (body.action === 'CHECK_IN') nextStatus = 'CHECKED_IN';
     else if (body.status && ALLOWED_STATUSES.includes(body.status)) {
       nextStatus = body.status;
     }
@@ -543,16 +649,46 @@ export async function PATCH(
       return NextResponse.json(
         {
           error:
-            'Provide a valid action (CANCEL, COMPLETE, CONFIRM) or status.',
+            'Provide a valid action (CANCEL, COMPLETE, CONFIRM, CHECK_IN) or status.',
         },
         { status: 400 }
       );
+    }
+
+    if (existing && nextStatus === 'CHECKED_IN') {
+      if (existing.status === 'CHECKED_IN') {
+        return NextResponse.json(
+          {
+            message: `Booking ${cleanRef} is already checked in.`,
+            alreadyCheckedIn: true,
+            persistedToDatabase: true,
+            booking: existing,
+          },
+          { status: 200 }
+        );
+      }
+      if (existing.status === 'CANCELLED' || existing.status === 'COMPLETED') {
+        return NextResponse.json(
+          {
+            error: `Cannot check in a ${existing.status} booking.`,
+            booking: existing,
+          },
+          { status: 409 }
+        );
+      }
     }
 
     const dbResult = await updateBookingStatusTransactionalInMySql(
       cleanRef,
       nextStatus
     );
+
+    if (dbResult.conflictError) {
+      return NextResponse.json(
+        { error: dbResult.conflictError, status: dbResult.status },
+        { status: 409 }
+      );
+    }
 
     if (!existing && !dbResult.found) {
       return NextResponse.json(
@@ -563,6 +699,23 @@ export async function PATCH(
           error: `Booking ${cleanRef} was not found or could not be updated.`,
         },
         { status: 404 }
+      );
+    }
+
+    if (dbResult.alreadyCheckedIn) {
+      const currentRecord = existing
+        ? { ...existing, status: 'CHECKED_IN' as BookingStatus }
+        : undefined;
+      if (currentRecord) bookingStore.set(cleanRef, currentRecord);
+      return NextResponse.json(
+        {
+          message: `Booking ${cleanRef} is already checked in.`,
+          alreadyCheckedIn: true,
+          persistedToDatabase: true,
+          status: 'CHECKED_IN',
+          booking: currentRecord,
+        },
+        { status: 200 }
       );
     }
 
@@ -588,6 +741,7 @@ export async function PATCH(
     return NextResponse.json(
       {
         message: `Booking ${cleanRef} updated to ${nextStatus}.`,
+        alreadyCheckedIn: false,
         persistedToDatabase: dbResult.updated,
         booking: updatedRecord,
       },

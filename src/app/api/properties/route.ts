@@ -1,3 +1,4 @@
+import type { RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import { ABMATO_LOCATIONS, ABMATO_PROPERTIES } from '@/data/properties';
 import {
@@ -37,6 +38,108 @@ interface UpsertPropertyUnitBody {
   description?: string;
   actorEmail?: string;
   actorRole?: StaffRole;
+}
+
+interface ActiveBookingRangeRow extends RowDataPacket {
+  unit_id: string;
+  check_in: string | Date;
+  check_out: string | Date;
+  status: string;
+}
+
+interface ActiveHoldRow extends RowDataPacket {
+  unit_id: string;
+  stay_date: string | Date;
+  state: string;
+}
+
+async function loadActiveOccupancyByUnit(): Promise<
+  Map<
+    string,
+    {
+      blockedDateRanges: Array<{ checkIn: string; checkOut: string }>;
+      activeBookingCount: number;
+      isCurrentlyOccupied: boolean;
+    }
+  >
+> {
+  const occupancy = new Map<
+    string,
+    {
+      blockedDateRanges: Array<{ checkIn: string; checkOut: string }>;
+      activeBookingCount: number;
+      isCurrentlyOccupied: boolean;
+    }
+  >();
+
+  const ensureEntry = (unitId: string) => {
+    const existing = occupancy.get(unitId);
+    if (existing) return existing;
+    const created = {
+      blockedDateRanges: [],
+      activeBookingCount: 0,
+      isCurrentlyOccupied: false,
+    };
+    occupancy.set(unitId, created);
+    return created;
+  };
+
+  const connection = await createMySqlConnection();
+  if (!connection) return occupancy;
+
+  try {
+    const todayIso = new Date().toISOString().slice(0, 10);
+
+    const [bookingRows] = await connection.query<ActiveBookingRangeRow[]>(
+      `SELECT unit_id, check_in, check_out, status
+       FROM bookings
+       WHERE status IN ('CONFIRMED', 'CHECKED_IN')
+         AND check_out >= CURDATE()`
+    );
+
+    for (const row of bookingRows) {
+      const unitId = String(row.unit_id);
+      const checkIn = String(row.check_in).slice(0, 10);
+      const checkOut = String(row.check_out).slice(0, 10);
+      const entry = ensureEntry(unitId);
+      entry.blockedDateRanges.push({ checkIn, checkOut });
+      entry.activeBookingCount += 1;
+      if (
+        String(row.status) === 'CHECKED_IN' ||
+        (checkIn <= todayIso && checkOut > todayIso)
+      ) {
+        entry.isCurrentlyOccupied = true;
+      }
+    }
+
+    const [holdRows] = await connection.query<ActiveHoldRow[]>(
+      `SELECT unit_id, stay_date, state
+       FROM inventory_calendar
+       WHERE stay_date >= CURDATE()
+         AND (
+           state = 'BOOKED'
+           OR (state = 'HELD' AND expires_at IS NOT NULL AND expires_at > NOW())
+         )`
+    );
+
+    for (const row of holdRows) {
+      const unitId = String(row.unit_id);
+      const stayDate = String(row.stay_date).slice(0, 10);
+      const nextDate = new Date(`${stayDate}T00:00:00Z`);
+      nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+      const entry = ensureEntry(unitId);
+      entry.blockedDateRanges.push({
+        checkIn: stayDate,
+        checkOut: nextDate.toISOString().slice(0, 10),
+      });
+    }
+  } catch {
+    // Ignore occupancy lookup errors so catalog remains available
+  } finally {
+    await connection.end();
+  }
+
+  return occupancy;
 }
 
 async function tryPersistUnitToMySql(unit: PropertyUnit): Promise<boolean> {
@@ -219,18 +322,34 @@ export async function GET(request: NextRequest) {
   const locationParam = searchParams.get('location')?.trim();
 
   const dbUnits = await tryLoadUnitsFromMySql(locationParam);
-  const filtered =
+  const baseUnits =
     dbUnits && dbUnits.length > 0
       ? dbUnits
       : locationParam && VALID_LOCATIONS.includes(locationParam as LocationName)
       ? runtimeCatalog.filter((u) => u.location === locationParam)
       : runtimeCatalog;
 
+  const occupancyMap = await loadActiveOccupancyByUnit();
+
+  const enrichedUnits = baseUnits.map((unit) => {
+    const occ = occupancyMap.get(unit.id);
+    const mergedRanges = [
+      ...unit.blockedDateRanges,
+      ...(occ?.blockedDateRanges ?? []),
+    ];
+    return {
+      ...unit,
+      blockedDateRanges: mergedRanges,
+      activeBookingCount: occ?.activeBookingCount ?? 0,
+      isCurrentlyOccupied: occ?.isCurrentlyOccupied ?? false,
+    };
+  });
+
   return NextResponse.json(
     {
       locations: ABMATO_LOCATIONS,
-      count: filtered.length,
-      units: filtered,
+      count: enrichedUnits.length,
+      units: enrichedUnits,
     },
     { status: 200 }
   );
