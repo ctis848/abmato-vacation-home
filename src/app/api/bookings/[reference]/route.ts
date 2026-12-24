@@ -1,8 +1,8 @@
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
-import mysql from 'mysql2/promise';
+import type mysql from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import { ABMATO_PROPERTIES } from '@/data/properties';
-import { createMySqlConnection } from '@/lib/db';
+import { createMySqlConnection, getMySqlPool } from '@/lib/db';
 import {
   BookingRecord,
   BookingStatus,
@@ -57,33 +57,6 @@ const ALLOWED_STATUSES: BookingStatus[] = [
 ];
 
 const bookingStore = new Map<string, BookingRecord>();
-
-let dbPool: mysql.Pool | null = null;
-
-function getDbPool(): mysql.Pool | null {
-  const host = process.env.DATABASE_HOST;
-  const user = process.env.DATABASE_USER;
-  const password = process.env.DATABASE_PASSWORD;
-  const database = process.env.DATABASE_NAME;
-  if (!host || !user || !database) return null;
-
-  if (!dbPool) {
-    dbPool = mysql.createPool({
-      host,
-      port: Number(process.env.DATABASE_PORT || 3306),
-      user,
-      password,
-      database,
-      waitForConnections: true,
-      connectionLimit: 5,
-      ssl:
-        process.env.DATABASE_SSL === 'true'
-          ? { rejectUnauthorized: false }
-          : undefined,
-    });
-  }
-  return dbPool;
-}
 
 function normalizeStatus(raw: string | null | undefined): BookingStatus {
   if (raw === 'PENDING_HOLD' || raw === 'PENDING_PAYMENT') {
@@ -144,7 +117,7 @@ async function tryPersistChargeToMySql(
   reference: string,
   charge: GuestBillCharge
 ): Promise<boolean> {
-  const pool = getDbPool();
+  const pool = getMySqlPool();
   const runWith = async (exec: {
     query: mysql.Pool['query'];
     execute: mysql.Pool['execute'];
@@ -340,7 +313,7 @@ async function tryLoadBookingFromMySql(
   };
 
   try {
-    const pool = getDbPool();
+    const pool = getMySqlPool();
     if (pool) {
       const [rows] = await pool.query<BookingRow[]>(querySql, [reference]);
       if (!Array.isArray(rows) || rows.length === 0) return null;
@@ -374,7 +347,7 @@ async function updateBookingStatusTransactionalInMySql(
   reference: string,
   nextStatus: BookingStatus
 ): Promise<TransitionResult> {
-  const pool = getDbPool();
+  const pool = getMySqlPool();
   if (!pool) {
     const conn = await createMySqlConnection();
     if (!conn) {
@@ -748,10 +721,9 @@ export async function PATCH(
       { status: 200 }
     );
   } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Invalid booking status update payload.';
     console.error('[bookings/[reference]] PATCH failed:', err);
-    return NextResponse.json(
-    { error: 'Invalid booking status update payload.' },
-    { status: 400 }
-  );
+    return NextResponse.json({ error: message }, { status: 400 });
   }
 }
