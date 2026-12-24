@@ -1,5 +1,6 @@
+import type { RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
+import { createMySqlConnection, getMySqlPool } from '@/lib/db';
 import { StaffRole } from '@/types/booking';
 import {
   ALL_RBAC_PERMISSIONS,
@@ -10,35 +11,10 @@ import {
 } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
 
-let pool: mysql.Pool | null = null;
-
-function getDbPool(): mysql.Pool | null {
-  const host = process.env.DATABASE_HOST;
-  const user = process.env.DATABASE_USER;
-  const password = process.env.DATABASE_PASSWORD;
-  const database = process.env.DATABASE_NAME;
-  if (!host || !user || !database) return null;
-
-  if (!pool) {
-    pool = mysql.createPool({
-      host,
-      port: Number(process.env.DATABASE_PORT || 3306),
-      user,
-      password,
-      database,
-      waitForConnections: true,
-      connectionLimit: 5,
-      ssl:
-        process.env.DATABASE_SSL === 'true'
-          ? { rejectUnauthorized: false }
-          : undefined,
-    });
-  }
-  return pool;
-}
-
-async function ensureRolePermissionsTable(db: mysql.Pool) {
-  await db.execute(`
+async function ensureRolePermissionsTable(
+  exec: { execute: (sql: string) => Promise<unknown> }
+) {
+  await exec.execute(`
     CREATE TABLE IF NOT EXISTS role_permissions (
       role_name VARCHAR(40) NOT NULL,
       permission_key VARCHAR(64) NOT NULL,
@@ -58,14 +34,16 @@ async function loadMatrixFromMySql(): Promise<{
     SUPER_ADMIN: [...ALL_RBAC_PERMISSIONS],
   };
 
-  const db = getDbPool();
-  if (!db) {
+  const pool = getMySqlPool();
+  const conn = pool ? null : await createMySqlConnection();
+  if (!pool && !conn) {
     return { roles: merged, loadedFromDatabase: false };
   }
 
   try {
-    await ensureRolePermissionsTable(db);
-    const [rows] = await db.query<mysql.RowDataPacket[]>(
+    const exec = pool ?? conn!;
+    await ensureRolePermissionsTable(exec);
+    const [rows] = await exec.query<RowDataPacket[]>(
       'SELECT role_name, permission_key FROM role_permissions'
     );
 
@@ -90,14 +68,20 @@ async function loadMatrixFromMySql(): Promise<{
 
     for (const roleName of CONFIGURABLE_STAFF_ROLES) {
       const perms = Array.from(grouped.get(roleName) ?? []);
-      merged[roleName] = perms;
-      setRolePermissionsForRole(roleName, perms);
+      if (perms.length > 0) {
+        merged[roleName] = perms;
+        setRolePermissionsForRole(roleName, perms);
+      }
     }
 
     return { roles: merged, loadedFromDatabase: true };
   } catch (err) {
     console.error('[permissions] loadMatrixFromMySql failed:', err);
     return { roles: merged, loadedFromDatabase: false };
+  } finally {
+    if (conn) {
+      await conn.end();
+    }
   }
 }
 
@@ -105,12 +89,49 @@ async function persistRolePermissionsToMySql(
   role: Exclude<StaffRole, 'SUPER_ADMIN'>,
   permissions: RbacPermission[]
 ): Promise<boolean> {
-  const db = getDbPool();
-  if (!db) return false;
+  const pool = getMySqlPool();
+  if (pool) {
+    const conn = await pool.getConnection();
+    try {
+      await ensureRolePermissionsTable(conn);
+      await conn.beginTransaction();
 
-  const conn = await db.getConnection();
+      await conn.execute('DELETE FROM role_permissions WHERE role_name = ?', [
+        role,
+      ]);
+
+      if (permissions.length > 0) {
+        const placeholders = permissions.map(() => '(?, ?)').join(', ');
+        const values: string[] = [];
+        for (const perm of permissions) {
+          values.push(role, perm);
+        }
+        await conn.execute(
+          `INSERT INTO role_permissions (role_name, permission_key) VALUES ${placeholders}`,
+          values
+        );
+      }
+
+      await conn.commit();
+      return true;
+    } catch (err) {
+      try {
+        await conn.rollback();
+      } catch {
+        // Ignore rollback errors
+      }
+      console.error('[permissions] persistRolePermissionsToMySql failed:', err);
+      return false;
+    } finally {
+      conn.release();
+    }
+  }
+
+  const conn = await createMySqlConnection();
+  if (!conn) return false;
+
   try {
-    await ensureRolePermissionsTable(db);
+    await ensureRolePermissionsTable(conn);
     await conn.beginTransaction();
 
     await conn.execute('DELETE FROM role_permissions WHERE role_name = ?', [
@@ -140,7 +161,7 @@ async function persistRolePermissionsToMySql(
     console.error('[permissions] persistRolePermissionsToMySql failed:', err);
     return false;
   } finally {
-    conn.release();
+    await conn.end();
   }
 }
 
@@ -225,7 +246,9 @@ export async function PATCH(request: NextRequest) {
     setRolePermissionsForRole(roleKey, nextPermissions);
 
     const { roles: updatedMatrix } = await loadMatrixFromMySql();
-    updatedMatrix[roleKey] = nextPermissions;
+    if (!persistedToDatabase) {
+      updatedMatrix[roleKey] = nextPermissions;
+    }
 
     recordAuditLog({
       actorEmail,

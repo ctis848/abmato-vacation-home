@@ -1,6 +1,8 @@
+import type mysql from 'mysql2/promise';
+import type { RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import { CurrencyCode, StaffRole } from '@/types/booking';
-import { createMySqlConnection } from '@/lib/db';
+import { createMySqlConnection, getMySqlPool } from '@/lib/db';
 import { hasPermission } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
 
@@ -13,7 +15,7 @@ export interface CurrencyRateConfig {
 }
 
 // Default rates relative to 1 NGN (NGN is base currency = 1)
-let currentRates: CurrencyRateConfig = {
+const DEFAULT_RATES: CurrencyRateConfig = {
   NGN: 1,
   USD: 1 / 1600,
   EUR: 1 / 1730,
@@ -35,116 +37,132 @@ interface UpdateRatesBody {
 async function tryPersistRatesToMySql(
   rates: CurrencyRateConfig
 ): Promise<boolean> {
-  try {
-    const connection = await createMySqlConnection();
-    if (!connection) {
-      return false;
+  const pool = getMySqlPool();
+  const runWith = async (exec: Pick<mysql.Pool, 'execute'>) => {
+    const entries: Array<{
+      code: CurrencyCode;
+      rateFromNgn: number;
+      ngnPerUnit: number;
+    }> = [
+      { code: 'NGN', rateFromNgn: 1, ngnPerUnit: 1 },
+      {
+        code: 'USD',
+        rateFromNgn: rates.USD,
+        ngnPerUnit: Number((1 / rates.USD).toFixed(2)),
+      },
+      {
+        code: 'EUR',
+        rateFromNgn: rates.EUR,
+        ngnPerUnit: Number((1 / rates.EUR).toFixed(2)),
+      },
+      {
+        code: 'GBP',
+        rateFromNgn: rates.GBP,
+        ngnPerUnit: Number((1 / rates.GBP).toFixed(2)),
+      },
+    ];
+
+    for (const row of entries) {
+      await exec.execute(
+        `INSERT INTO currency_rates (currency_code, rate_from_ngn, ngn_per_unit)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           rate_from_ngn = VALUES(rate_from_ngn),
+           ngn_per_unit = VALUES(ngn_per_unit)`,
+        [row.code, row.rateFromNgn, row.ngnPerUnit]
+      );
     }
+  };
 
+  try {
+    if (pool) {
+      await runWith(pool);
+      return true;
+    }
+    const connection = await createMySqlConnection();
+    if (!connection) return false;
     try {
-      const entries: Array<{
-        code: CurrencyCode;
-        rateFromNgn: number;
-        ngnPerUnit: number;
-      }> = [
-        { code: 'NGN', rateFromNgn: 1, ngnPerUnit: 1 },
-        {
-          code: 'USD',
-          rateFromNgn: rates.USD,
-          ngnPerUnit: Number((1 / rates.USD).toFixed(2)),
-        },
-        {
-          code: 'EUR',
-          rateFromNgn: rates.EUR,
-          ngnPerUnit: Number((1 / rates.EUR).toFixed(2)),
-        },
-        {
-          code: 'GBP',
-          rateFromNgn: rates.GBP,
-          ngnPerUnit: Number((1 / rates.GBP).toFixed(2)),
-        },
-      ];
-
-      for (const row of entries) {
-        await connection.execute(
-          `INSERT INTO currency_rates (currency_code, rate_from_ngn, ngn_per_unit)
-           VALUES (?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             rate_from_ngn = VALUES(rate_from_ngn),
-             ngn_per_unit = VALUES(ngn_per_unit)`,
-          [row.code, row.rateFromNgn, row.ngnPerUnit]
-        );
-      }
+      await runWith(connection);
       return true;
     } finally {
       await connection.end();
     }
-  } catch {
+  } catch (err) {
+    console.error('[api/currencies] tryPersistRatesToMySql failed:', err);
     return false;
   }
 }
 
 async function tryLoadRatesFromMySql(): Promise<CurrencyRateConfig | null> {
-  try {
-    const connection = await createMySqlConnection();
-    if (!connection) {
+  const sql = `SELECT currency_code, rate_from_ngn, updated_at
+               FROM currency_rates`;
+
+  let rows: RowDataPacket[] | null = null;
+  const pool = getMySqlPool();
+  if (pool) {
+    try {
+      const [res] = await pool.query<RowDataPacket[]>(sql);
+      rows = res;
+    } catch (err) {
+      console.error('[api/currencies] pool query failed:', err);
       return null;
     }
-
+  } else {
+    const connection = await createMySqlConnection();
+    if (!connection) return null;
     try {
-      const [rows] = await connection.execute(
-        `SELECT currency_code, rate_from_ngn, updated_at
-         FROM currency_rates`
-      );
-
-      if (!Array.isArray(rows) || rows.length === 0) {
-        return null;
-      }
-
-      const next: CurrencyRateConfig = { ...currentRates };
-      let latestUpdatedAt = currentRates.updatedAt;
-
-      for (const rawRow of rows) {
-        const row = rawRow as Record<string, unknown>;
-        const code = String(row.currency_code) as CurrencyCode;
-        const rateVal = Number(row.rate_from_ngn);
-        if (
-          ['NGN', 'USD', 'EUR', 'GBP'].includes(code) &&
-          Number.isFinite(rateVal) &&
-          rateVal > 0
-        ) {
-          next[code] = rateVal;
-        }
-        if (row.updated_at) {
-          const iso =
-            row.updated_at instanceof Date
-              ? row.updated_at.toISOString()
-              : String(row.updated_at);
-          if (iso > latestUpdatedAt) {
-            latestUpdatedAt = iso;
-          }
-        }
-      }
-
-      next.NGN = 1;
-      next.updatedAt = latestUpdatedAt;
-      return next;
+      const [res] = await connection.execute<RowDataPacket[]>(sql);
+      rows = res;
+    } catch (err) {
+      console.error('[api/currencies] connection execute failed:', err);
+      return null;
     } finally {
       await connection.end();
     }
-  } catch {
+  }
+
+  if (!Array.isArray(rows) || rows.length === 0) {
     return null;
   }
+
+  const next: CurrencyRateConfig = { ...DEFAULT_RATES };
+  let latestUpdatedAt = DEFAULT_RATES.updatedAt;
+
+  for (const rawRow of rows) {
+    const code = String(rawRow.currency_code) as CurrencyCode;
+    const rateVal = Number(rawRow.rate_from_ngn);
+    if (
+      ['NGN', 'USD', 'EUR', 'GBP'].includes(code) &&
+      Number.isFinite(rateVal) &&
+      rateVal > 0
+    ) {
+      next[code] = rateVal;
+    }
+    if (rawRow.updated_at) {
+      const iso =
+        rawRow.updated_at instanceof Date
+          ? rawRow.updated_at.toISOString()
+          : String(rawRow.updated_at);
+      if (iso > latestUpdatedAt) {
+        latestUpdatedAt = iso;
+      }
+    }
+  }
+
+  next.NGN = 1;
+  next.updatedAt = latestUpdatedAt;
+  return next;
 }
 
 export async function GET() {
   const dbRates = await tryLoadRatesFromMySql();
-  const rates = dbRates ?? currentRates;
+  const rates = dbRates ?? DEFAULT_RATES;
 
   return NextResponse.json(
     {
       baseCurrency: 'NGN' as CurrencyCode,
       rates,
+      persistedToDatabase: dbRates !== null,
     },
     { status: 200 }
   );
@@ -176,6 +194,7 @@ export async function PATCH(request: NextRequest) {
     }
 
     const verifiedRole: StaffRole = actorRole;
+    const currentRates = (await tryLoadRatesFromMySql()) ?? DEFAULT_RATES;
 
     const nextUsd =
       body.usdPerNgn && body.usdPerNgn > 0
@@ -198,7 +217,7 @@ export async function PATCH(request: NextRequest) {
         ? 1 / body.ngnPerGbp
         : currentRates.GBP;
 
-    currentRates = {
+    const updatedRates: CurrencyRateConfig = {
       NGN: 1,
       USD: nextUsd,
       EUR: nextEur,
@@ -206,7 +225,8 @@ export async function PATCH(request: NextRequest) {
       updatedAt: new Date().toISOString(),
     };
 
-    const persistedToDatabase = await tryPersistRatesToMySql(currentRates);
+    const persistedToDatabase = await tryPersistRatesToMySql(updatedRates);
+    const persistedRates = (await tryLoadRatesFromMySql()) ?? updatedRates;
 
     recordAuditLog({
       actorEmail,
@@ -221,7 +241,7 @@ export async function PATCH(request: NextRequest) {
       {
         message: 'Exchange rates updated.',
         persistedToDatabase,
-        rates: currentRates,
+        rates: persistedRates,
       },
       { status: 200 }
     );
