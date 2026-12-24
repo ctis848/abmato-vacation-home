@@ -26,6 +26,11 @@ import {
 
 type CategoryFilter = 'All' | PropertyCategory | 'Single Room';
 
+type CatalogUnitWithOccupancy = PropertyUnit & {
+  activeBookingCount?: number;
+  isCurrentlyOccupied?: boolean;
+};
+
 const CATEGORIES: CategoryFilter[] = [
   'All',
   'Single Room',
@@ -137,13 +142,17 @@ function rangesOverlap(
 }
 
 function bookingMatchesUnit(b: BookingRecord, unit: PropertyUnit): boolean {
-  if (b.unit.id === unit.id) return true;
-  if (
-    b.unit.unitCode &&
-    unit.unitCode &&
-    b.unit.unitCode.trim().toUpperCase() === unit.unitCode.trim().toUpperCase() &&
-    b.unit.location === unit.location
-  ) {
+  const bUnitId = String(b.unit?.id ?? '').trim().toLowerCase();
+  const uId = String(unit.id ?? '').trim().toLowerCase();
+  if (bUnitId && uId && bUnitId === uId) return true;
+
+  const bCode = String(b.unit?.unitCode ?? '').trim().toUpperCase();
+  const uCode = String(unit.unitCode ?? '').trim().toUpperCase();
+  if (bCode && uCode && bCode === uCode) return true;
+
+  const bName = String(b.unit?.name ?? '').trim().toLowerCase();
+  const uName = String(unit.name ?? '').trim().toLowerCase();
+  if (bName && uName && bName === uName && b.unit?.location === unit.location) {
     return true;
   }
   return false;
@@ -155,17 +164,29 @@ function findBlockingBooking(
   checkOut: string,
   bookings: BookingRecord[]
 ): BookingRecord | null {
-  if (!checkIn || !checkOut) return null;
-  const start = parseDayUtc(checkIn);
-  const end = parseDayUtc(checkOut);
-  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return null;
+  const hasRange =
+    Boolean(checkIn && checkOut) &&
+    !Number.isNaN(parseDayUtc(checkIn)) &&
+    !Number.isNaN(parseDayUtc(checkOut)) &&
+    parseDayUtc(checkOut) > parseDayUtc(checkIn);
 
   for (const b of bookings) {
-    if (!BLOCKING_BOOKING_STATUSES.has(String(b.status).toUpperCase())) {
+    const statusUpper = String(b.status).toUpperCase();
+    if (!BLOCKING_BOOKING_STATUSES.has(statusUpper)) {
       continue;
     }
     if (!bookingMatchesUnit(b, unit)) continue;
-    if (rangesOverlap(checkIn, checkOut, b.quote.checkIn, b.quote.checkOut)) {
+
+    if (!hasRange) {
+      if (statusUpper === 'CHECKED_IN' || statusUpper === 'CONFIRMED') {
+        return b;
+      }
+      continue;
+    }
+
+    const bCheckIn = String(b.quote?.checkIn ?? '').slice(0, 10);
+    const bCheckOut = String(b.quote?.checkOut ?? '').slice(0, 10);
+    if (bCheckIn && bCheckOut && rangesOverlap(checkIn, checkOut, bCheckIn, bCheckOut)) {
       return b;
     }
   }
@@ -173,23 +194,30 @@ function findBlockingBooking(
 }
 
 function isUnitAvailable(
-  unit: PropertyUnit,
+  unit: CatalogUnitWithOccupancy,
   checkIn: string,
   checkOut: string,
   bookings: BookingRecord[]
 ): boolean {
-  if (!checkIn || !checkOut) return true;
-  const start = parseDayUtc(checkIn);
-  const end = parseDayUtc(checkOut);
-  if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return true;
+  if (unit.isCurrentlyOccupied) {
+    return false;
+  }
 
-  const blockedByCatalog = unit.blockedDateRanges.some((range) => {
-    const { from, to } = extractBlockedBounds(range);
-    if (!from || !to) return false;
-    return rangesOverlap(checkIn, checkOut, from, to);
-  });
+  const hasRange =
+    Boolean(checkIn && checkOut) &&
+    !Number.isNaN(parseDayUtc(checkIn)) &&
+    !Number.isNaN(parseDayUtc(checkOut)) &&
+    parseDayUtc(checkOut) > parseDayUtc(checkIn);
 
-  if (blockedByCatalog) return false;
+  if (hasRange) {
+    const blockedByCatalog = (unit.blockedDateRanges ?? []).some((range) => {
+      const { from, to } = extractBlockedBounds(range);
+      if (!from || !to) return false;
+      return rangesOverlap(checkIn, checkOut, from, to);
+    });
+    if (blockedByCatalog) return false;
+  }
+
   return findBlockingBooking(unit, checkIn, checkOut, bookings) === null;
 }
 
@@ -263,7 +291,9 @@ function bookingStatusBadgeClass(status: string): string {
 
 export default function HomePage() {
   const [currency, setCurrency] = useState<CurrencyCode>('NGN');
-  const [catalog, setCatalog] = useState<PropertyUnit[]>(ABMATO_PROPERTIES);
+  const [catalog, setCatalog] = useState<CatalogUnitWithOccupancy[]>(
+    ABMATO_PROPERTIES
+  );
   const [selectedLocation, setSelectedLocation] = useState<
     'All' | LocationName
   >('All');
@@ -324,6 +354,20 @@ export default function HomePage() {
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
   const [bookingsModalOpen, setBookingsModalOpen] = useState<boolean>(false);
 
+  const syncCatalog = useCallback(async () => {
+    try {
+      const propRes = await fetch('/api/properties', { cache: 'no-store' });
+      if (propRes.ok) {
+        const propData = await propRes.json();
+        if (Array.isArray(propData.units) && propData.units.length > 0) {
+          setCatalog(propData.units as CatalogUnitWithOccupancy[]);
+        }
+      }
+    } catch {
+      // Fallback to existing catalog
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
 
@@ -344,7 +388,7 @@ export default function HomePage() {
         if (propRes.ok) {
           const propData = await propRes.json();
           if (Array.isArray(propData.units) && propData.units.length > 0) {
-            setCatalog(propData.units as PropertyUnit[]);
+            setCatalog(propData.units as CatalogUnitWithOccupancy[]);
           }
         }
 
@@ -455,6 +499,7 @@ export default function HomePage() {
           params.bookingReference;
 
         let merged = await refreshBookings();
+        void syncCatalog();
 
         const lookupTarget = settledRef || params.txRef;
         if (lookupTarget) {
@@ -548,7 +593,7 @@ export default function HomePage() {
         setIsVerifyingCallback(false);
       }
     },
-    [refreshBookings]
+    [refreshBookings, syncCatalog]
   );
 
   useEffect(() => {
@@ -923,14 +968,18 @@ export default function HomePage() {
     return ABMATO_LOCATIONS.find((l) => l.id === selectedLocation) ?? null;
   }, [selectedLocation]);
 
-  const handleBookingCreated = useCallback((record: BookingRecord) => {
-    setBookings((prev) => {
-      const merged = mergeBookingsByReference([record], prev);
-      writeSessionConfirmedBookings(merged);
-      return merged;
-    });
-    setAvailabilityAlert(null);
-  }, []);
+  const handleBookingCreated = useCallback(
+    (record: BookingRecord) => {
+      setBookings((prev) => {
+        const merged = mergeBookingsByReference([record], prev);
+        writeSessionConfirmedBookings(merged);
+        return merged;
+      });
+      setAvailabilityAlert(null);
+      void syncCatalog();
+    },
+    [syncCatalog]
+  );
 
   const handleGuestOnlineCheckIn = async (booking: BookingRecord) => {
     setCheckInNotice(null);
@@ -970,6 +1019,7 @@ export default function HomePage() {
         writeSessionConfirmedBookings(updated);
         return updated;
       });
+      void syncCatalog();
 
       setCheckInNotice(
         data?.alreadyCheckedIn
@@ -1359,7 +1409,7 @@ export default function HomePage() {
                 key={unit.id}
                 unit={unit}
                 currency={currency}
-                onSelectUnit={(u) => setDetailUnit(u)}
+                onSelectUnit={(u) => handleProceedToBooking(u)}
               />
             ))}
           </div>
