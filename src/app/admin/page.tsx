@@ -495,6 +495,7 @@ export default function AdminBookingsPage() {
   const [folioCopiedMsg, setFolioCopiedMsg] = useState<string | null>(null);
 
   const folioDialogRef = useRef<HTMLDivElement | null>(null);
+  const roomFormRef = useRef<HTMLFormElement | null>(null);
   const [folioOffset, setFolioOffset] = useState<PopupDragOffset>({ x: 0, y: 0 });
   const [folioSize, setFolioSize] = useState<PopupSize | null>(null);
   const [isFolioDragging, setIsFolioDragging] = useState<boolean>(false);
@@ -1588,7 +1589,10 @@ export default function AdminBookingsPage() {
     setNewRoomName(unit.name);
     setNewCategory(unit.category);
     setNewNightlyRateNGN(String(unit.nightlyRateNGN));
-    setUnitStatusMsg(null);
+    setUnitStatusMsg(
+      `Editing ${unit.unitCode} — update fields above and click Update Room.`
+    );
+    roomFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   };
 
   const handleAddOrUpdateRoom = async (e: React.FormEvent) => {
@@ -2283,7 +2287,13 @@ export default function AdminBookingsPage() {
 
           {effectivePage === 'rooms' && (
             <section className="space-y-4">
-              <form onSubmit={handleAddOrUpdateRoom} className="bg-white border rounded-xl p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 items-end">
+              <form
+                ref={roomFormRef}
+                onSubmit={handleAddOrUpdateRoom}
+                className={`bg-white border rounded-xl p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 items-end ${
+                  editingUnitId ? 'border-[#dfa974] ring-1 ring-[#dfa974]' : ''
+                }`}
+              >
                 <select value={newLocation} disabled={!hasAllLocationAccess} onChange={(e) => { const loc = e.target.value as LocationName; setNewLocation(loc); setNewApartmentName(`Abmato ${loc}`); }} className="border rounded px-2.5 py-2 text-sm">
                   {allowedBranchLocations.map((loc) => <option key={loc} value={loc}>{loc}</option>)}
                 </select>
@@ -2309,7 +2319,10 @@ export default function AdminBookingsPage() {
                   </button>
                 )}
               </form>
-              {unitStatusMsg ? <p className="text-xs font-semibold text-emerald-700">{unitStatusMsg}</p> : null}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500">
+                <span>Double-click any room row below to load it into the top editor.</span>
+                {unitStatusMsg ? <span className="font-semibold text-emerald-700">{unitStatusMsg}</span> : null}
+              </div>
               <div className="bg-white border rounded-xl overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead className="bg-stone-100 text-xs uppercase">
@@ -2324,13 +2337,21 @@ export default function AdminBookingsPage() {
                   <tbody className="divide-y">
                     {filteredUnits.map((u) => {
                       const eff = getEffectiveNightlyRateNGN(u, calendarPreviewDate);
+                      const isEditingRow = editingUnitId === u.id;
                       return (
-                        <tr key={u.id}>
+                        <tr
+                          key={u.id}
+                          onDoubleClick={() => openEditRoom(u)}
+                          title="Double-click to edit in top bar"
+                          className={`cursor-pointer select-none transition ${
+                            isEditingRow ? 'bg-amber-50' : 'hover:bg-stone-50'
+                          }`}
+                        >
                           <td className="py-2.5 px-4 font-semibold">{u.location}</td>
                           <td className="py-2.5 px-4 font-mono text-xs">{u.unitCode}</td>
                           <td className="py-2.5 px-4">{u.name}</td>
                           <td className="py-2.5 px-4 font-bold text-[#dfa974]">{formatMoneyFromNGN(eff.rateNGN, currency)}</td>
-                          <td className="py-2.5 px-4 text-right space-x-2">
+                          <td className="py-2.5 px-4 text-right space-x-2" onDoubleClick={(e) => e.stopPropagation()}>
                             <button type="button" onClick={() => openEditRoom(u)} className="text-xs border rounded px-2.5 py-1 cursor-pointer">Edit</button>
                             <button type="button" disabled={unitBusyId === u.id} onClick={() => void handleDeleteRoom(u)} className="text-xs border border-rose-300 bg-rose-50 text-rose-700 rounded px-2.5 py-1 cursor-pointer disabled:opacity-50">
                               {unitBusyId === u.id ? 'Deleting...' : 'Delete'}
