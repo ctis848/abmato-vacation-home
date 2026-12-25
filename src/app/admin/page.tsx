@@ -594,6 +594,16 @@ export default function AdminBookingsPage() {
   const [passwordBusy, setPasswordBusy] = useState<boolean>(false);
   const [deletingStaffId, setDeletingStaffId] = useState<string | null>(null);
 
+  const [myProfileOpen, setMyProfileOpen] = useState<boolean>(false);
+  const [myProfileTab, setMyProfileTab] = useState<'PROFILE' | 'PASSWORD'>('PROFILE');
+  const [myProfileName, setMyProfileName] = useState<string>('');
+  const [myProfileEmail, setMyProfileEmail] = useState<string>('');
+  const [myNewPassword, setMyNewPassword] = useState<string>('');
+  const [myConfirmPassword, setMyConfirmPassword] = useState<string>('');
+  const [myProfileBusy, setMyProfileBusy] = useState<boolean>(false);
+  const [myProfileNotice, setMyProfileNotice] = useState<string | null>(null);
+  const [myProfileError, setMyProfileError] = useState<string | null>(null);
+
   const [internalMessages, setInternalMessages] = useState<FloatingInternalMessage[]>([]);
   const [chatUserFilter] = useState<string>('all');
   const [msgRecipient, setMsgRecipient] = useState<string>('ALL_STAFF');
@@ -1240,7 +1250,118 @@ export default function AdminBookingsPage() {
     setActiveStaff(null);
     setSelectedBooking(null);
     setLedgerConfirmationBooking(null);
+    setMyProfileOpen(false);
     clearStaffSession();
+  };
+
+  const openMyProfileModal = () => {
+    if (!activeStaff) return;
+    setMyProfileName(activeStaff.fullName);
+    setMyProfileEmail(activeStaff.email);
+    setMyNewPassword('');
+    setMyConfirmPassword('');
+    setMyProfileNotice(null);
+    setMyProfileError(null);
+    setMyProfileTab('PROFILE');
+    setMyProfileOpen(true);
+  };
+
+  const handleSaveMyProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeStaff) return;
+    setMyProfileError(null);
+    setMyProfileNotice(null);
+    setMyProfileBusy(true);
+
+    const nextName = myProfileName.trim();
+    const nextEmail = myProfileEmail.trim().toLowerCase();
+
+    try {
+      const res = await fetchWithTimeout('/api/staff', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: activeStaff.id,
+          userId: activeStaff.id,
+          targetEmail: activeStaff.email,
+          action: 'UPDATE_PROFILE',
+          fullName: nextName,
+          email: nextEmail,
+          role: activeStaff.role,
+          location: activeStaff.location,
+          isActive: activeStaff.isActive !== false,
+          actorEmail: activeStaff.email,
+          actorRole: activeStaff.role,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMyProfileError(data.error || `Could not update profile (${res.status}).`);
+        return;
+      }
+
+      const updatedUser: StaffUser = {
+        ...activeStaff,
+        ...(data.user ?? {}),
+        fullName: nextName,
+        email: nextEmail,
+      };
+      setActiveStaff(updatedUser);
+      setActiveStaffSession(updatedUser);
+      setStaffUsers((prev) =>
+        prev.map((u) => (u.id === updatedUser.id ? { ...u, ...updatedUser } : u))
+      );
+      setMyProfileNotice('Your profile has been updated.');
+    } catch {
+      setMyProfileError('Network error while updating your profile.');
+    } finally {
+      setMyProfileBusy(false);
+    }
+  };
+
+  const handleChangeMyPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeStaff) return;
+    setMyProfileError(null);
+    setMyProfileNotice(null);
+
+    if (myNewPassword.length < 8) {
+      setMyProfileError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (myNewPassword !== myConfirmPassword) {
+      setMyProfileError('New password and confirmation do not match.');
+      return;
+    }
+
+    setMyProfileBusy(true);
+    try {
+      const res = await fetchWithTimeout('/api/staff', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: activeStaff.id,
+          userId: activeStaff.id,
+          targetEmail: activeStaff.email,
+          action: 'CHANGE_PASSWORD',
+          password: myNewPassword,
+          actorEmail: activeStaff.email,
+          actorRole: activeStaff.role,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMyProfileError(data.error || `Could not change password (${res.status}).`);
+        return;
+      }
+      setMyNewPassword('');
+      setMyConfirmPassword('');
+      setMyProfileNotice('Your password has been updated.');
+    } catch {
+      setMyProfileError('Network error while updating your password.');
+    } finally {
+      setMyProfileBusy(false);
+    }
   };
 
   const handleCreateStaffUser = async (e: React.FormEvent) => {
@@ -2140,6 +2261,13 @@ export default function AdminBookingsPage() {
             </div>
             <div className="flex flex-wrap gap-2">
               <Link href="/pms/finance" className="border px-3.5 py-2 rounded text-xs font-semibold">Finance Page</Link>
+              <button
+                type="button"
+                onClick={openMyProfileModal}
+                className="border border-stone-300 bg-white hover:border-[#dfa974] px-3.5 py-2 rounded text-xs font-semibold cursor-pointer"
+              >
+                My Profile
+              </button>
               <button type="button" onClick={() => void handleStaffLogout()} className="border border-rose-300 bg-rose-50 text-rose-700 px-3.5 py-2 rounded text-xs font-semibold cursor-pointer">
                 Sign Out
               </button>
@@ -3014,6 +3142,154 @@ export default function AdminBookingsPage() {
           )}
         </main>
       </div>
+
+      {myProfileOpen && activeStaff && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-md w-full shadow-2xl border overflow-hidden">
+            <div className="bg-[#19191a] text-white px-5 py-4 flex items-center justify-between">
+              <div>
+                <p className="text-[10px] uppercase tracking-[0.2em] text-[#dfa974] font-bold">
+                  {activeStaff.role} &bull; {activeStaff.location}
+                </p>
+                <h3 className="font-serif text-lg font-bold">My Account</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMyProfileOpen(false)}
+                className="text-stone-300 hover:text-white text-2xl leading-none cursor-pointer"
+              >
+                &times;
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="flex gap-2 border-b pb-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMyProfileTab('PROFILE');
+                    setMyProfileError(null);
+                    setMyProfileNotice(null);
+                  }}
+                  className={`px-3 py-1.5 rounded text-xs font-semibold cursor-pointer ${
+                    myProfileTab === 'PROFILE' ? 'bg-[#19191a] text-white' : 'bg-stone-100 text-stone-700'
+                  }`}
+                >
+                  Edit Profile
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMyProfileTab('PASSWORD');
+                    setMyProfileError(null);
+                    setMyProfileNotice(null);
+                  }}
+                  className={`px-3 py-1.5 rounded text-xs font-semibold cursor-pointer ${
+                    myProfileTab === 'PASSWORD' ? 'bg-[#19191a] text-white' : 'bg-stone-100 text-stone-700'
+                  }`}
+                >
+                  Change Password
+                </button>
+              </div>
+
+              {myProfileError ? (
+                <p className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded p-2.5">
+                  {myProfileError}
+                </p>
+              ) : null}
+              {myProfileNotice ? (
+                <p className="text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded p-2.5">
+                  {myProfileNotice}
+                </p>
+              ) : null}
+
+              {myProfileTab === 'PROFILE' ? (
+                <form onSubmit={handleSaveMyProfile} className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">Full Name</label>
+                    <input
+                      type="text"
+                      value={myProfileName}
+                      onChange={(e) => setMyProfileName(e.target.value)}
+                      required
+                      className="w-full border rounded px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">Email Address</label>
+                    <input
+                      type="email"
+                      value={myProfileEmail}
+                      onChange={(e) => setMyProfileEmail(e.target.value)}
+                      required
+                      className="w-full border rounded px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setMyProfileOpen(false)}
+                      className="border text-xs font-semibold px-4 py-2 rounded cursor-pointer"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={myProfileBusy}
+                      className="bg-[#dfa974] text-white text-xs font-semibold uppercase px-4 py-2 rounded cursor-pointer disabled:opacity-50"
+                    >
+                      {myProfileBusy ? 'Saving...' : 'Save Profile'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <form onSubmit={handleChangeMyPassword} className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">New Password</label>
+                    <input
+                      type="password"
+                      value={myNewPassword}
+                      onChange={(e) => setMyNewPassword(e.target.value)}
+                      minLength={8}
+                      required
+                      placeholder="Minimum 8 characters"
+                      className="w-full border rounded px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-600 mb-1">Confirm New Password</label>
+                    <input
+                      type="password"
+                      value={myConfirmPassword}
+                      onChange={(e) => setMyConfirmPassword(e.target.value)}
+                      minLength={8}
+                      required
+                      placeholder="Re-enter new password"
+                      className="w-full border rounded px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setMyProfileOpen(false)}
+                      className="border text-xs font-semibold px-4 py-2 rounded cursor-pointer"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={myProfileBusy}
+                      className="bg-[#19191a] text-white text-xs font-semibold uppercase px-4 py-2 rounded cursor-pointer disabled:opacity-50"
+                    >
+                      {myProfileBusy ? 'Updating...' : 'Update Password'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {selectedBooking && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
