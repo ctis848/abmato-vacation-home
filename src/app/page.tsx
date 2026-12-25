@@ -5,11 +5,7 @@ import Navbar from '@/components/Navbar';
 import PropertyCard from '@/components/PropertyCard';
 import PropertyDetailModal from '@/components/PropertyDetailModal';
 import BookingModal from '@/components/BookingModal';
-import {
-  ABMATO_LOCATIONS,
-  ABMATO_PROPERTIES,
-  ABMATO_SERVICE_MENU,
-} from '@/data/properties';
+import { ABMATO_LOCATIONS } from '@/data/properties';
 import { formatMoneyFromNGN } from '@/lib/pricing';
 import {
   BlockedDateRange,
@@ -291,9 +287,7 @@ function bookingStatusBadgeClass(status: string): string {
 
 export default function HomePage() {
   const [currency, setCurrency] = useState<CurrencyCode>('NGN');
-  const [catalog, setCatalog] = useState<CatalogUnitWithOccupancy[]>(
-    ABMATO_PROPERTIES
-  );
+  const [catalog, setCatalog] = useState<CatalogUnitWithOccupancy[]>([]);
   const [selectedLocation, setSelectedLocation] = useState<
     'All' | LocationName
   >('All');
@@ -321,13 +315,7 @@ export default function HomePage() {
   const [lookupLoading, setLookupLoading] = useState<boolean>(false);
   const [lookupMessage, setLookupMessage] = useState<string | null>(null);
 
-  const [menuItems, setMenuItems] = useState<MenuChartItem[]>(() =>
-    ABMATO_SERVICE_MENU.map((item) => ({
-      ...item,
-      isAvailable: true,
-      updatedAt: '2026-12-12T08:00:00.000Z',
-    }))
-  );
+  const [menuItems, setMenuItems] = useState<MenuChartItem[]>([]);
   const [menuDeptFilter, setMenuDeptFilter] = useState<'All' | ServiceDepartment>(
     'All'
   );
@@ -359,7 +347,7 @@ export default function HomePage() {
       const propRes = await fetch('/api/properties', { cache: 'no-store' });
       if (propRes.ok) {
         const propData = await propRes.json();
-        if (Array.isArray(propData.units) && propData.units.length > 0) {
+        if (Array.isArray(propData.units)) {
           setCatalog(propData.units as CatalogUnitWithOccupancy[]);
         }
       }
@@ -387,14 +375,14 @@ export default function HomePage() {
 
         if (propRes.ok) {
           const propData = await propRes.json();
-          if (Array.isArray(propData.units) && propData.units.length > 0) {
+          if (Array.isArray(propData.units)) {
             setCatalog(propData.units as CatalogUnitWithOccupancy[]);
           }
         }
 
         if (menuRes.ok) {
           const menuData = await menuRes.json();
-          if (Array.isArray(menuData.items) && menuData.items.length > 0) {
+          if (Array.isArray(menuData.items)) {
             setMenuItems(menuData.items as MenuChartItem[]);
           }
         }
@@ -403,7 +391,7 @@ export default function HomePage() {
           await fxRes.json().catch(() => null);
         }
       } catch {
-        // Fallback to static catalog and menu
+        // Keep empty state until DB responds
       }
     }
 

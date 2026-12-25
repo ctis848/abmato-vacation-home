@@ -18,37 +18,31 @@ const VALID_DEPARTMENTS: ServiceDepartment[] = [
   'Kitchen',
 ];
 
-const serviceRequestsStore: HospitalityServiceRequest[] = [
-  {
-    requestId: 'SRV-2026-8401',
-    location: 'Ogbomoso',
-    roomOrApartment: 'Abmato Ogbomoso — Room 104',
-    guestName: 'Adebayo Kunle',
-    department: 'Kitchen',
-    itemsSummary: '1x Abmato Smoky Jollof & Grilled Chicken Platter',
-    estimatedTotalNGN: 12500,
-    paymentMode: 'BILL_TO_ROOM',
-    billedToGuestBill: true,
-    notifiedDepartments: ['Kitchen', 'Frontdesk'],
-    notes: 'Extra plantain please',
-    status: 'PREPARING',
-    createdAt: '2026-12-12T08:15:00.000Z',
-  },
-  {
-    requestId: 'SRV-2026-8402',
-    location: 'Abuja',
-    roomOrApartment: 'Abmato Abuja — Lagos Apartment',
-    guestName: 'Chidinma Okafor',
-    department: 'Bar',
-    itemsSummary: '1x Signature Abmato Classic Chapman Pitcher',
-    estimatedTotalNGN: 7500,
-    paymentMode: 'PAID_UPFRONT',
-    billedToGuestBill: false,
-    notifiedDepartments: ['Kitchen', 'Frontdesk'],
-    status: 'RECEIVED',
-    createdAt: '2026-12-12T08:30:00.000Z',
-  },
-];
+const serviceRequestsStore: HospitalityServiceRequest[] = [];
+
+async function ensureServiceRequestsTable(
+  conn: Awaited<ReturnType<typeof createMySqlConnection>>
+): Promise<void> {
+  if (!conn) return;
+  await conn.execute(`
+    CREATE TABLE IF NOT EXISTS service_requests (
+      request_id VARCHAR(64) PRIMARY KEY,
+      location VARCHAR(32) NOT NULL,
+      room_or_apartment VARCHAR(191) NOT NULL,
+      booking_reference VARCHAR(64) NULL,
+      guest_name VARCHAR(160) NOT NULL,
+      department VARCHAR(32) NOT NULL,
+      items_summary TEXT NOT NULL,
+      estimated_total_ngn INT NOT NULL DEFAULT 0,
+      payment_mode VARCHAR(32) NOT NULL DEFAULT 'BILL_TO_ROOM',
+      billed_to_guest_bill TINYINT(1) NOT NULL DEFAULT 1,
+      payment_reference VARCHAR(128) NULL,
+      notes TEXT NULL,
+      status VARCHAR(32) NOT NULL DEFAULT 'RECEIVED',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
 
 async function notifyKitchenAndFrontdeskInMySql(params: {
   requestId: string;
@@ -108,6 +102,7 @@ async function tryPersistNewServiceRequestToMySql(
     if (!conn) return false;
 
     try {
+      await ensureServiceRequestsTable(conn);
       await conn.execute(
         `INSERT INTO service_requests (
           request_id, location, room_or_apartment, booking_reference,
@@ -148,6 +143,7 @@ async function tryUpdateServiceStatusInMySql(
     if (!conn) return false;
 
     try {
+      await ensureServiceRequestsTable(conn);
       await conn.execute(
         `UPDATE service_requests SET status = ? WHERE request_id = ?`,
         [status, requestId]
@@ -170,6 +166,7 @@ async function tryLoadServiceRequestsFromMySql(
     if (!conn) return null;
 
     try {
+      await ensureServiceRequestsTable(conn);
       const conditions: string[] = [];
       const params: string[] = [];
 
@@ -197,7 +194,7 @@ async function tryLoadServiceRequestsFromMySql(
         params
       );
 
-      if (!Array.isArray(rows) || rows.length === 0) return null;
+      if (!Array.isArray(rows)) return null;
 
       return rows.map((rawRow) => {
         const row = rawRow as Record<string, unknown>;
@@ -250,7 +247,7 @@ export async function GET(request: NextRequest) {
 
   const dbRequests = await tryLoadServiceRequestsFromMySql(loc, dept);
   const filtered =
-    dbRequests && dbRequests.length > 0
+    dbRequests !== null
       ? dbRequests
       : serviceRequestsStore.filter((item) => {
           if (
@@ -455,24 +452,31 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
+    const persistedToDatabase = await tryUpdateServiceStatusInMySql(
+      requestId,
+      status
+    );
     const idx = serviceRequestsStore.findIndex(
       (r) => r.requestId === requestId
     );
-    if (idx < 0) {
+    if (idx >= 0) {
+      serviceRequestsStore[idx] = {
+        ...serviceRequestsStore[idx],
+        status,
+      };
+    } else if (!persistedToDatabase) {
       return NextResponse.json(
         { error: 'Service request not found.' },
         { status: 404 }
       );
     }
 
-    const persistedToDatabase = await tryUpdateServiceStatusInMySql(
-      requestId,
-      status
-    );
-    serviceRequestsStore[idx] = {
-      ...serviceRequestsStore[idx],
-      status,
-    };
+    const currentItem =
+      idx >= 0
+        ? serviceRequestsStore[idx]
+        : (await tryLoadServiceRequestsFromMySql())?.find(
+            (r) => r.requestId === requestId
+          );
 
     recordAuditLog({
       actorEmail,
@@ -480,13 +484,15 @@ export async function PATCH(request: NextRequest) {
       action: 'SERVICE_STATUS_UPDATED',
       entityType: 'BOOKING',
       entityId: requestId,
-      details: `Updated ${serviceRequestsStore[idx].department} ticket ${requestId} (${serviceRequestsStore[idx].location}) to ${status}.`,
+      details: `Updated ${currentItem?.department ?? 'SERVICE'} ticket ${requestId} (${
+        currentItem?.location ?? 'ALL'
+      }) to ${status}.`,
     });
 
     return NextResponse.json(
       {
         persistedToDatabase,
-        request: serviceRequestsStore[idx],
+        request: currentItem ?? { requestId, status },
       },
       { status: 200 }
     );

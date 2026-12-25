@@ -7,6 +7,7 @@ export interface FlutterwaveSettlementInput {
   paymentReference: string;
   transactionId?: string | null;
   bookingReference?: string | null;
+  unitId?: string | null;
   amountNGN: number;
   currency?: string;
   channel?: string | null;
@@ -33,8 +34,20 @@ async function resolveValidUnitId(
       params?: unknown[]
     ) => Promise<[T, unknown]>;
   },
-  location?: string | null
+  location?: string | null,
+  preferredUnitId?: string | null
 ): Promise<string> {
+  if (preferredUnitId?.trim()) {
+    const trimmedUnitId = preferredUnitId.trim();
+    const [exactRows] = await conn.query<RowDataPacket[]>(
+      `SELECT id FROM property_units WHERE id = ? LIMIT 1`,
+      [trimmedUnitId]
+    );
+    if (exactRows.length > 0 && exactRows[0].id) {
+      return String(exactRows[0].id);
+    }
+  }
+
   const candidateIds = ABMATO_PROPERTIES.map((u) => u.id).filter(Boolean);
 
   if (location?.trim()) {
@@ -178,7 +191,11 @@ export async function settleFlutterwavePaymentInMySql(
 
     // Backfill a bookings row for verified payments that have no pre-existing hold
     if (!bookingId && status === 'SUCCESS') {
-      const resolvedUnitId = await resolveValidUnitId(conn, input.location);
+      const resolvedUnitId = await resolveValidUnitId(
+        conn,
+        input.location,
+        input.unitId
+      );
 
       bookingReference =
         bookingReference ||

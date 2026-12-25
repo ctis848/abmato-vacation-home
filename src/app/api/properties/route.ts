@@ -1,6 +1,6 @@
 import type { RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
-import { ABMATO_LOCATIONS, ABMATO_PROPERTIES } from '@/data/properties';
+import { ABMATO_LOCATIONS } from '@/data/properties';
 import {
   LocationName,
   PropertyCategory,
@@ -19,7 +19,7 @@ const VALID_CATEGORIES: PropertyCategory[] = [
   'Beachfront Residence',
 ];
 
-const runtimeCatalog: PropertyUnit[] = [...ABMATO_PROPERTIES];
+const runtimeCatalog: PropertyUnit[] = [];
 
 interface UpsertPropertyUnitBody {
   id?: string;
@@ -51,6 +51,36 @@ interface ActiveHoldRow extends RowDataPacket {
   unit_id: string;
   stay_date: string | Date;
   state: string;
+}
+
+async function ensurePropertyUnitsTable(
+  connection: Awaited<ReturnType<typeof createMySqlConnection>>
+): Promise<void> {
+  if (!connection) return;
+  await connection.execute(`
+    CREATE TABLE IF NOT EXISTS property_units (
+      id VARCHAR(128) PRIMARY KEY,
+      property_id VARCHAR(64) NOT NULL,
+      apartment_name VARCHAR(160) NULL,
+      unit_code VARCHAR(64) NOT NULL,
+      name VARCHAR(160) NOT NULL,
+      category VARCHAR(64) NOT NULL,
+      max_guests INT NOT NULL DEFAULT 2,
+      bedrooms INT NOT NULL DEFAULT 1,
+      bathrooms INT NOT NULL DEFAULT 1,
+      size_sqm INT NOT NULL DEFAULT 55,
+      bed_type VARCHAR(64) NOT NULL DEFAULT 'King Bed',
+      nightly_rate_ngn INT NOT NULL DEFAULT 0,
+      cleaning_fee_ngn INT NOT NULL DEFAULT 0,
+      service_fee_rate DECIMAL(5,4) NOT NULL DEFAULT 0.1000,
+      rating DECIMAL(3,2) NOT NULL DEFAULT 4.90,
+      review_count INT NOT NULL DEFAULT 0,
+      is_instant_book TINYINT(1) NOT NULL DEFAULT 1,
+      hero_image VARCHAR(255) NOT NULL DEFAULT '/img/room/room-1.jpg',
+      description TEXT NULL,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )
+  `);
 }
 
 async function loadActiveOccupancyByUnit(): Promise<
@@ -145,18 +175,19 @@ async function loadActiveOccupancyByUnit(): Promise<
 async function tryPersistUnitToMySql(unit: PropertyUnit): Promise<boolean> {
   try {
     const connection = await createMySqlConnection();
-    if (!connection) {
-      return false;
-    }
+    if (!connection) return false;
 
     try {
+      await ensurePropertyUnitsTable(connection);
       await connection.execute(
         `INSERT INTO property_units (
-          id, property_id, unit_code, name, category, max_guests, bedrooms,
+          id, property_id, apartment_name, unit_code, name, category, max_guests, bedrooms,
           bathrooms, size_sqm, bed_type, nightly_rate_ngn, cleaning_fee_ngn,
           service_fee_rate, rating, review_count, is_instant_book, hero_image, description
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
+          apartment_name = VALUES(apartment_name),
+          unit_code = VALUES(unit_code),
           name = VALUES(name),
           category = VALUES(category),
           nightly_rate_ngn = VALUES(nightly_rate_ngn),
@@ -165,6 +196,7 @@ async function tryPersistUnitToMySql(unit: PropertyUnit): Promise<boolean> {
         [
           unit.id,
           unit.propertyId,
+          unit.apartmentName ?? `Abmato ${unit.location}`,
           unit.unitCode,
           unit.name,
           unit.category,
@@ -195,14 +227,11 @@ async function tryPersistUnitToMySql(unit: PropertyUnit): Promise<boolean> {
 async function tryDeleteUnitFromMySql(id: string): Promise<boolean> {
   try {
     const connection = await createMySqlConnection();
-    if (!connection) {
-      return false;
-    }
+    if (!connection) return false;
 
     try {
-      await connection.execute(`DELETE FROM property_units WHERE id = ?`, [
-        id,
-      ]);
+      await ensurePropertyUnitsTable(connection);
+      await connection.execute(`DELETE FROM property_units WHERE id = ?`, [id]);
       return true;
     } finally {
       await connection.end();
@@ -232,11 +261,10 @@ async function tryLoadUnitsFromMySql(
 ): Promise<PropertyUnit[] | null> {
   try {
     const connection = await createMySqlConnection();
-    if (!connection) {
-      return null;
-    }
+    if (!connection) return null;
 
     try {
+      await ensurePropertyUnitsTable(connection);
       const [rows] = await connection.execute(
         `SELECT id, property_id, apartment_name, unit_code, name, category,
                 max_guests, bedrooms, bathrooms, size_sqm, bed_type,
@@ -246,9 +274,7 @@ async function tryLoadUnitsFromMySql(
          ORDER BY updated_at DESC`
       );
 
-      if (!Array.isArray(rows) || rows.length === 0) {
-        return null;
-      }
+      if (!Array.isArray(rows)) return null;
 
       const mapped: PropertyUnit[] = rows.map((rawRow) => {
         const row = rawRow as Record<string, unknown>;
@@ -276,24 +302,15 @@ async function tryLoadUnitsFromMySql(
           sizeSqm: Number(row.size_sqm ?? 55),
           bedType: String(row.bed_type || 'King Bed'),
           nightlyRateNGN: Number(row.nightly_rate_ngn),
-          cleaningFeeNGN: Number(row.cleaning_fee_ngn ?? 15000),
-          serviceFeeRate: Number(row.service_fee_rate ?? 0.1),
-          rating: Number(row.rating ?? 4.9),
-          reviewCount: Number(row.review_count ?? 12),
+          cleaningFeeNGN: Number(row.cleaning_fee_ngn ?? 0),
+          serviceFeeRate: Number(row.service_fee_rate ?? 0),
+          rating: Number(row.rating ?? 0),
+          reviewCount: Number(row.review_count ?? 0),
           isInstantBook: Boolean(row.is_instant_book ?? 1),
           heroImage,
           gallery: [heroImage, '/img/room/room-details.jpg'],
-          highlights: [
-            `Location: ${location}`,
-            '24/7 Power & Concierge',
-            'Instant Booking',
-          ],
-          amenities: [
-            'Free Wi-Fi',
-            'Smart TV',
-            'Air Conditioning',
-            '24/7 Security',
-          ],
+          highlights: [`Location: ${location}`],
+          amenities: [],
           description: row.description
             ? String(row.description)
             : `${name} in ${location} under Abmato Vacation Home.`,
@@ -323,7 +340,7 @@ export async function GET(request: NextRequest) {
 
   const dbUnits = await tryLoadUnitsFromMySql(locationParam);
   const baseUnits =
-    dbUnits && dbUnits.length > 0
+    dbUnits !== null
       ? dbUnits
       : locationParam && VALID_LOCATIONS.includes(locationParam as LocationName)
       ? runtimeCatalog.filter((u) => u.location === locationParam)
@@ -381,7 +398,6 @@ export async function POST(request: NextRequest) {
     }
 
     const verifiedRole: StaffRole = actorRole;
-
     const location = body.location;
     if (!location || !VALID_LOCATIONS.includes(location)) {
       return NextResponse.json(
@@ -414,42 +430,45 @@ export async function POST(request: NextRequest) {
         ? body.category
         : 'Hotel Suite';
 
-    const existingIndex = runtimeCatalog.findIndex(
+    const dbUnits = await tryLoadUnitsFromMySql();
+    const existingUnit = (dbUnits ?? runtimeCatalog).find(
       (u) =>
         (body.id && u.id === body.id) ||
         (u.location === location && u.unitCode.toUpperCase() === unitCode)
     );
 
-    if (existingIndex >= 0) {
-      const current = runtimeCatalog[existingIndex];
+    if (existingUnit) {
       const updated: PropertyUnit = {
-        ...current,
+        ...existingUnit,
+        location,
         name,
         unitCode,
         category,
-        apartmentName: body.apartmentName?.trim() || current.apartmentName,
+        apartmentName: body.apartmentName?.trim() || existingUnit.apartmentName,
         nightlyRateNGN: Math.round(nightlyRateNGN),
         cleaningFeeNGN:
           body.cleaningFeeNGN !== undefined && Number(body.cleaningFeeNGN) >= 0
             ? Math.round(Number(body.cleaningFeeNGN))
-            : current.cleaningFeeNGN,
+            : existingUnit.cleaningFeeNGN,
         maxGuests:
           body.maxGuests && Number(body.maxGuests) > 0
             ? Number(body.maxGuests)
-            : current.maxGuests,
+            : existingUnit.maxGuests,
         bedrooms:
           body.bedrooms && Number(body.bedrooms) > 0
             ? Number(body.bedrooms)
-            : current.bedrooms,
+            : existingUnit.bedrooms,
         bathrooms:
           body.bathrooms && Number(body.bathrooms) > 0
             ? Number(body.bathrooms)
-            : current.bathrooms,
-        description: body.description?.trim() || current.description,
+            : existingUnit.bathrooms,
+        description: body.description?.trim() || existingUnit.description,
       };
 
       const persistedToDatabase = await tryPersistUnitToMySql(updated);
-      runtimeCatalog[existingIndex] = updated;
+      const idx = runtimeCatalog.findIndex((u) => u.id === existingUnit.id);
+      if (idx >= 0) runtimeCatalog[idx] = updated;
+      else runtimeCatalog.unshift(updated);
 
       recordAuditLog({
         actorEmail,
@@ -457,7 +476,7 @@ export async function POST(request: NextRequest) {
         action: 'PROPERTY_UNIT_UPDATED',
         entityType: 'PROPERTY',
         entityId: updated.unitCode,
-        details: `Updated ${updated.name} (${updated.location}) nightly rate to ₦${updated.nightlyRateNGN.toLocaleString()}.`,
+        details: `Updated ${updated.name} (${updated.location}) nightly rate to NGN ${updated.nightlyRateNGN.toLocaleString()}.`,
       });
 
       return NextResponse.json(
@@ -500,28 +519,15 @@ export async function POST(request: NextRequest) {
       cleaningFeeNGN:
         body.cleaningFeeNGN !== undefined && Number(body.cleaningFeeNGN) >= 0
           ? Math.round(Number(body.cleaningFeeNGN))
-          : 20000,
-      serviceFeeRate: 0.1,
-      rating: 4.9,
-      reviewCount: 12,
+          : 0,
+      serviceFeeRate: 0,
+      rating: 0,
+      reviewCount: 0,
       isInstantBook: true,
       heroImage: '/img/room/room-1.jpg',
-      gallery: [
-        '/img/room/room-1.jpg',
-        '/img/room/room-2.jpg',
-        '/img/room/room-details.jpg',
-      ],
-      highlights: [
-        `Location: ${location}`,
-        '24/7 Power & Concierge',
-        'Instant Booking',
-      ],
-      amenities: [
-        'Free Wi-Fi',
-        'Smart TV',
-        'Air Conditioning',
-        '24/7 Security',
-      ],
+      gallery: ['/img/room/room-1.jpg'],
+      highlights: [`Location: ${location}`],
+      amenities: [],
       description:
         body.description?.trim() ||
         `${name} in ${location} under Abmato Vacation Home.`,
@@ -537,7 +543,7 @@ export async function POST(request: NextRequest) {
       action: 'PROPERTY_UNIT_CREATED',
       entityType: 'PROPERTY',
       entityId: newUnit.unitCode,
-      details: `Added ${newUnit.name} (${newUnit.unitCode}) in ${newUnit.location} at ₦${newUnit.nightlyRateNGN.toLocaleString()}/night.`,
+      details: `Added ${newUnit.name} (${newUnit.unitCode}) in ${newUnit.location} at NGN ${newUnit.nightlyRateNGN.toLocaleString()}/night.`,
     });
 
     return NextResponse.json(
@@ -576,8 +582,12 @@ export async function DELETE(request: NextRequest) {
     }
 
     const targetId = idParam || body.id?.trim() || '';
-    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
-    const actorRole = body.actorRole;
+    const actorEmail =
+      searchParams.get('actorEmail')?.trim() ||
+      body.actorEmail?.trim() ||
+      'anonymous@abmatos.com';
+    const actorRole =
+      (searchParams.get('actorRole') as StaffRole | undefined) || body.actorRole;
 
     if (!hasPermission(actorRole, 'MANAGE_PROPERTIES') || !actorRole) {
       return NextResponse.json(

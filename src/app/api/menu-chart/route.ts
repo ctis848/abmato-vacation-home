@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { ABMATO_SERVICE_MENU } from '@/data/properties';
 import { createMySqlConnection } from '@/lib/db';
 import { hasPermission } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
@@ -16,12 +15,7 @@ const VALID_DEPARTMENTS: ServiceDepartment[] = [
   'Kitchen',
 ];
 
-let menuChartStore: MenuChartItem[] = ABMATO_SERVICE_MENU.map((item) => ({
-  ...item,
-  isAvailable: true,
-  location: 'ALL',
-  updatedAt: '2026-12-12T08:00:00.000Z',
-}));
+let menuChartStore: MenuChartItem[] = [];
 
 function canManageMenuChart(role?: StaffRole): boolean {
   if (!role) return false;
@@ -62,7 +56,7 @@ async function tryLoadMenuFromMySql(): Promise<MenuChartItem[] | null> {
          FROM menu_chart_items
          ORDER BY department ASC, name ASC`
       );
-      if (!Array.isArray(rows) || rows.length === 0) return null;
+      if (!Array.isArray(rows)) return null;
       return rows.map((rawRow) => {
         const row = rawRow as Record<string, unknown>;
         return {
@@ -148,8 +142,7 @@ export async function GET(request: NextRequest) {
   const includeUnavailable = searchParams.get('includeUnavailable') === 'true';
 
   const dbItems = await tryLoadMenuFromMySql();
-  const sourceList =
-    dbItems && dbItems.length > 0 ? dbItems : menuChartStore;
+  const sourceList = dbItems !== null ? dbItems : menuChartStore;
 
   const filtered = sourceList.filter((item) => {
     if (!includeUnavailable && !item.isAvailable) return false;
@@ -280,7 +273,9 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    const existing = menuChartStore.find((m) => m.id === id);
+    const dbItems = await tryLoadMenuFromMySql();
+    const existing =
+      (dbItems ?? menuChartStore).find((m) => m.id === id) ?? null;
     if (!existing) {
       return NextResponse.json(
         { error: 'Menu item not found.' },
@@ -339,18 +334,18 @@ export async function DELETE(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     let id = searchParams.get('id')?.trim() ?? '';
-    let actorEmail = 'admin@abmatos.com';
-    let actorRole: StaffRole | undefined;
+    let actorEmail = searchParams.get('actorEmail')?.trim() || 'admin@abmatos.com';
+    let actorRole = searchParams.get('actorRole') as StaffRole | undefined;
 
-    if (!id) {
+    if (!id || !actorRole) {
       const body = (await request.json().catch(() => ({}))) as {
         id?: string;
         actorEmail?: string;
         actorRole?: StaffRole;
       };
-      id = body.id?.trim() ?? '';
+      id = id || body.id?.trim() || '';
       actorEmail = body.actorEmail?.trim() || actorEmail;
-      actorRole = body.actorRole;
+      actorRole = actorRole || body.actorRole;
     }
 
     if (!canManageMenuChart(actorRole)) {
@@ -367,7 +362,8 @@ export async function DELETE(request: NextRequest) {
       );
     }
 
-    const target = menuChartStore.find((m) => m.id === id);
+    const dbItems = await tryLoadMenuFromMySql();
+    const target = (dbItems ?? menuChartStore).find((m) => m.id === id);
     menuChartStore = menuChartStore.filter((m) => m.id !== id);
     const persistedToDatabase = await tryDeleteMenuItemInMySql(id);
 

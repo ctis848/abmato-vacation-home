@@ -9,7 +9,6 @@ import {
   useGlobalStaffMessenger,
 } from '@/components/GlobalStaffMessengerProvider';
 import { FloatingInternalMessage } from '@/components/InternalMessengerToast';
-import { ABMATO_PROPERTIES } from '@/data/properties';
 import { formatMoneyFromNGN } from '@/lib/pricing';
 import {
   ALL_RBAC_PERMISSIONS,
@@ -219,6 +218,11 @@ interface PopupDragOffset {
   y: number;
 }
 
+interface PopupSize {
+  width: number;
+  height: number;
+}
+
 const GATEWAY_FILTERS: Array<'All' | PaymentGateway> = ['All', 'Flutterwave'];
 const LOCATION_FILTERS: Array<'All' | LocationName> = ['All', 'Abuja', 'Lagos', 'Ogbomoso'];
 const BRANCH_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
@@ -233,7 +237,7 @@ const ADMIN_PAGE_DEFINITIONS: Array<{
   {
     id: 'rooms',
     title: 'Location Rooms & Nightly Rates',
-    subtitle: 'Manage property units, scheduled date rates, and nightly pricing across branches.',
+    subtitle: 'Create, edit, delete, and schedule nightly pricing across branches.',
     permission: 'TAB_ROOMS',
   },
   {
@@ -305,7 +309,7 @@ const ADMIN_PAGE_DEFINITIONS: Array<{
   {
     id: 'menu-chart',
     title: 'Menu Chart',
-    subtitle: 'Create, edit menu items and prices, toggle availability, and remove items without code.',
+    subtitle: 'Create, edit, delete menu items and prices, toggle availability, and save to database.',
     permission: 'TAB_MENU_CHART',
   },
   {
@@ -489,13 +493,22 @@ export default function AdminBookingsPage() {
   const [billServiceToStay, setBillServiceToStay] = useState<boolean>(true);
   const [folioCopiedMsg, setFolioCopiedMsg] = useState<string | null>(null);
 
+  const folioDialogRef = useRef<HTMLDivElement | null>(null);
   const [folioOffset, setFolioOffset] = useState<PopupDragOffset>({ x: 0, y: 0 });
+  const [folioSize, setFolioSize] = useState<PopupSize | null>(null);
   const [isFolioDragging, setIsFolioDragging] = useState<boolean>(false);
+  const [isFolioResizing, setIsFolioResizing] = useState<boolean>(false);
   const folioDragStartRef = useRef<{
     pointerX: number;
     pointerY: number;
     originX: number;
     originY: number;
+  } | null>(null);
+  const folioResizeStartRef = useRef<{
+    pointerX: number;
+    pointerY: number;
+    startWidth: number;
+    startHeight: number;
   } | null>(null);
 
   const [serviceRequests, setServiceRequests] = useState<HospitalityServiceRequest[]>([]);
@@ -530,6 +543,7 @@ export default function AdminBookingsPage() {
   const [menuAvailable, setMenuAvailable] = useState<boolean>(true);
   const [editingMenuId, setEditingMenuId] = useState<string | null>(null);
   const [menuNotice, setMenuNotice] = useState<string | null>(null);
+  const [menuBusyId, setMenuBusyId] = useState<string | null>(null);
 
   const [, setIsLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -579,7 +593,7 @@ export default function AdminBookingsPage() {
   const [deletingStaffId, setDeletingStaffId] = useState<string | null>(null);
 
   const [internalMessages, setInternalMessages] = useState<FloatingInternalMessage[]>([]);
-  const [chatUserFilter, setChatUserFilter] = useState<string>('all');
+  const [chatUserFilter] = useState<string>('all');
   const [msgRecipient, setMsgRecipient] = useState<string>('ALL_STAFF');
   const [msgLocation, setMsgLocation] = useState<LocationName | 'ALL'>('ALL');
   const [msgSubject, setMsgSubject] = useState<string>('Operations Update');
@@ -601,20 +615,22 @@ export default function AdminBookingsPage() {
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [auditActionFilter, setAuditActionFilter] = useState<string>('ALL');
 
-  const [units, setUnits] = useState<PropertyUnit[]>(ABMATO_PROPERTIES);
+  const [units, setUnits] = useState<PropertyUnit[]>([]);
+  const [editingUnitId, setEditingUnitId] = useState<string | null>(null);
   const [newLocation, setNewLocation] = useState<LocationName>('Abuja');
   const [newApartmentName, setNewApartmentName] = useState<string>('Abmato Abuja');
   const [newRoomName, setNewRoomName] = useState<string>('');
   const [newUnitCode, setNewUnitCode] = useState<string>('');
   const [newCategory, setNewCategory] = useState<PropertyCategory>('Hotel Suite');
   const [newNightlyRateNGN, setNewNightlyRateNGN] = useState<string>('50000');
-  const [discountPercent, setDiscountPercent] = useState<string>('0');
+  const [discountPercent] = useState<string>('0');
   const [unitStatusMsg, setUnitStatusMsg] = useState<string | null>(null);
+  const [unitBusyId, setUnitBusyId] = useState<string | null>(null);
 
   const [rateSchedules, setRateSchedules] = useState<ScheduledRoomRateRule[]>(() =>
     readStoredRateSchedules()
   );
-  const [calendarPreviewDate, setCalendarPreviewDate] = useState<string>('2026-12-20');
+  const [calendarPreviewDate] = useState<string>('2026-12-20');
   const [scheduleUnitId, setScheduleUnitId] = useState<string>('');
   const [scheduleStartDate, setScheduleStartDate] = useState<string>('2026-12-20');
   const [scheduleEndDate, setScheduleEndDate] = useState<string>('2026-12-20');
@@ -806,7 +822,7 @@ export default function AdminBookingsPage() {
       const res = await fetchWithTimeout('/api/properties', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
-        if (Array.isArray(data.units) && data.units.length > 0) {
+        if (Array.isArray(data.units)) {
           setUnits(data.units as PropertyUnit[]);
         }
       }
@@ -1071,6 +1087,32 @@ export default function AdminBookingsPage() {
     };
   }, [isFolioDragging]);
 
+  useEffect(() => {
+    if (!isFolioResizing) return;
+    const onMove = (e: PointerEvent) => {
+      const start = folioResizeStartRef.current;
+      if (!start) return;
+      const maxWidth = Math.max(320, window.innerWidth - 24);
+      const maxHeight = Math.max(320, window.innerHeight - 24);
+      setFolioSize({
+        width: Math.min(maxWidth, Math.max(320, start.startWidth + (e.clientX - start.pointerX))),
+        height: Math.min(maxHeight, Math.max(320, start.startHeight + (e.clientY - start.pointerY))),
+      });
+    };
+    const onUp = () => {
+      folioResizeStartRef.current = null;
+      setIsFolioResizing(false);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [isFolioResizing]);
+
   const handleFolioPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     e.stopPropagation();
@@ -1080,6 +1122,19 @@ export default function AdminBookingsPage() {
       pointerY: e.clientY,
       originX: folioOffset.x,
       originY: folioOffset.y,
+    };
+  };
+
+  const handleFolioResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.stopPropagation();
+    const rect = folioDialogRef.current?.getBoundingClientRect();
+    setIsFolioResizing(true);
+    folioResizeStartRef.current = {
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      startWidth: folioSize?.width ?? rect?.width ?? 576,
+      startHeight: folioSize?.height ?? rect?.height ?? 360,
     };
   };
 
@@ -1424,9 +1479,19 @@ export default function AdminBookingsPage() {
     void loadLedgerSummary();
   };
 
+  const resetMenuForm = () => {
+    setEditingMenuId(null);
+    setMenuName('');
+    setMenuDepartment('Kitchen');
+    setMenuPriceNGN('10000');
+    setMenuDescription('');
+    setMenuAvailable(true);
+  };
+
   const handleSaveMenuItem = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canManageMenuChart) return;
+    if (!canManageMenuChart || !activeStaff) return;
+    setMenuNotice(null);
     const method = editingMenuId ? 'PATCH' : 'POST';
     const res = await fetchWithTimeout('/api/menu-chart', {
       method,
@@ -1438,16 +1503,45 @@ export default function AdminBookingsPage() {
         priceNGN: Math.max(0, Math.round(Number(menuPriceNGN) || 0)),
         description: menuDescription.trim(),
         isAvailable: menuAvailable,
-        actorEmail: activeStaff?.email,
-        actorRole: activeStaff?.role,
+        actorEmail: activeStaff.email,
+        actorRole: activeStaff.role,
       }),
     });
-    if (res.ok) {
-      setEditingMenuId(null);
-      setMenuName('');
-      setMenuDescription('');
-      setMenuNotice('Saved menu item.');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setMenuNotice(data.error || 'Could not save menu item.');
+      return;
+    }
+    resetMenuForm();
+    setMenuNotice(editingMenuId ? 'Updated menu item.' : 'Created menu item.');
+    void loadMenuChart();
+  };
+
+  const handleDeleteMenuItem = async (item: MenuChartItem) => {
+    if (!canManageMenuChart || !activeStaff) return;
+    if (!window.confirm(`Delete "${item.name}" from Menu Chart?`)) return;
+    setMenuBusyId(item.id);
+    setMenuNotice(null);
+    try {
+      const params = new URLSearchParams({
+        id: item.id,
+        actorEmail: activeStaff.email,
+        actorRole: activeStaff.role,
+      });
+      const res = await fetchWithTimeout(`/api/menu-chart?${params.toString()}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMenuNotice(data.error || 'Could not delete menu item.');
+        return;
+      }
+      if (editingMenuId === item.id) resetMenuForm();
+      setMenuChartItems((prev) => prev.filter((m) => m.id !== item.id));
+      setMenuNotice(`Deleted "${item.name}".`);
       void loadMenuChart();
+    } finally {
+      setMenuBusyId(null);
     }
   };
 
@@ -1477,9 +1571,28 @@ export default function AdminBookingsPage() {
     }
   };
 
+  const resetRoomForm = () => {
+    setEditingUnitId(null);
+    setNewRoomName('');
+    setNewUnitCode('');
+    setNewCategory('Hotel Suite');
+    setNewNightlyRateNGN('50000');
+  };
+
+  const openEditRoom = (unit: PropertyUnit) => {
+    setEditingUnitId(unit.id);
+    setNewLocation(unit.location);
+    setNewApartmentName(unit.apartmentName || `Abmato ${unit.location}`);
+    setNewUnitCode(unit.unitCode);
+    setNewRoomName(unit.name);
+    setNewCategory(unit.category);
+    setNewNightlyRateNGN(String(unit.nightlyRateNGN));
+    setUnitStatusMsg(null);
+  };
+
   const handleAddOrUpdateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEditRoomOrUnitPrice) return;
+    if (!canEditRoomOrUnitPrice || !activeStaff) return;
     const rawRate = Number(newNightlyRateNGN);
     if (!newRoomName.trim() || !newUnitCode.trim() || !rawRate || rawRate <= 0) return;
     const discountPct = canEditDiscount ? Math.min(100, Math.max(0, Number(discountPercent) || 0)) : 0;
@@ -1490,21 +1603,57 @@ export default function AdminBookingsPage() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        ...(editingUnitId ? { id: editingUnitId } : {}),
         location: targetRoomLoc,
         apartmentName: newApartmentName.trim() || `Abmato ${targetRoomLoc}`,
         name: newRoomName.trim(),
         unitCode: newUnitCode.trim().toUpperCase(),
         category: newCategory,
         nightlyRateNGN: effectiveRateNGN,
-        actorEmail: activeStaff?.email,
-        actorRole: activeStaff?.role,
+        actorEmail: activeStaff.email,
+        actorRole: activeStaff.role,
       }),
     });
-    if (res.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setUnitStatusMsg(data.error || 'Could not save room.');
+      return;
+    }
+    const wasEditing = Boolean(editingUnitId);
+    resetRoomForm();
+    void loadUnits();
+    setUnitStatusMsg(
+      `${wasEditing ? 'Updated' : 'Saved'} ${newUnitCode.trim().toUpperCase()} at NGN ${effectiveRateNGN.toLocaleString()}/night.`
+    );
+  };
+
+  const handleDeleteRoom = async (unit: PropertyUnit) => {
+    if (!canEditRoomOrUnitPrice || !activeStaff) return;
+    if (!window.confirm(`Delete room "${unit.name}" (${unit.unitCode})?`)) return;
+    setUnitBusyId(unit.id);
+    setUnitStatusMsg(null);
+    try {
+      const params = new URLSearchParams({
+        id: unit.id,
+        unitCode: unit.unitCode,
+        location: unit.location,
+        actorEmail: activeStaff.email,
+        actorRole: activeStaff.role,
+      });
+      const res = await fetchWithTimeout(`/api/properties?${params.toString()}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setUnitStatusMsg(data.error || 'Could not delete room.');
+        return;
+      }
+      if (editingUnitId === unit.id) resetRoomForm();
+      setUnits((prev) => prev.filter((u) => u.id !== unit.id));
+      setUnitStatusMsg(`Deleted ${unit.unitCode}.`);
       void loadUnits();
-      setNewRoomName('');
-      setNewUnitCode('');
-      setUnitStatusMsg(`Saved at NGN ${effectiveRateNGN.toLocaleString()}/night.`);
+    } finally {
+      setUnitBusyId(null);
     }
   };
 
@@ -2133,7 +2282,7 @@ export default function AdminBookingsPage() {
 
           {effectivePage === 'rooms' && (
             <section className="space-y-4">
-              <form onSubmit={handleAddOrUpdateRoom} className="bg-white border rounded-xl p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+              <form onSubmit={handleAddOrUpdateRoom} className="bg-white border rounded-xl p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 items-end">
                 <select value={newLocation} disabled={!hasAllLocationAccess} onChange={(e) => { const loc = e.target.value as LocationName; setNewLocation(loc); setNewApartmentName(`Abmato ${loc}`); }} className="border rounded px-2.5 py-2 text-sm">
                   {allowedBranchLocations.map((loc) => <option key={loc} value={loc}>{loc}</option>)}
                 </select>
@@ -2146,13 +2295,30 @@ export default function AdminBookingsPage() {
                   <option value="Beachfront Residence">Beachfront Residence</option>
                 </select>
                 <input type="number" value={newNightlyRateNGN} onChange={(e) => setNewNightlyRateNGN(e.target.value)} className="border rounded px-2.5 py-2 text-sm" />
-                <button type="submit" className="bg-[#dfa974] text-white text-xs font-semibold uppercase px-4 py-2.5 rounded cursor-pointer">Save Room</button>
+                <button type="submit" className="bg-[#dfa974] text-white text-xs font-semibold uppercase px-4 py-2.5 rounded cursor-pointer">
+                  {editingUnitId ? 'Update Room' : 'Save Room'}
+                </button>
+                {editingUnitId ? (
+                  <button type="button" onClick={resetRoomForm} className="border text-xs font-semibold px-3 py-2.5 rounded cursor-pointer">
+                    Cancel
+                  </button>
+                ) : (
+                  <button type="button" onClick={resetRoomForm} className="border text-xs font-semibold px-3 py-2.5 rounded cursor-pointer">
+                    New
+                  </button>
+                )}
               </form>
               {unitStatusMsg ? <p className="text-xs font-semibold text-emerald-700">{unitStatusMsg}</p> : null}
               <div className="bg-white border rounded-xl overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead className="bg-stone-100 text-xs uppercase">
-                    <tr><th className="py-3 px-4">Location</th><th className="py-3 px-4">Code</th><th className="py-3 px-4">Room</th><th className="py-3 px-4">Effective Rate</th></tr>
+                    <tr>
+                      <th className="py-3 px-4">Location</th>
+                      <th className="py-3 px-4">Code</th>
+                      <th className="py-3 px-4">Room</th>
+                      <th className="py-3 px-4">Effective Rate</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
                   </thead>
                   <tbody className="divide-y">
                     {filteredUnits.map((u) => {
@@ -2163,6 +2329,12 @@ export default function AdminBookingsPage() {
                           <td className="py-2.5 px-4 font-mono text-xs">{u.unitCode}</td>
                           <td className="py-2.5 px-4">{u.name}</td>
                           <td className="py-2.5 px-4 font-bold text-[#dfa974]">{formatMoneyFromNGN(eff.rateNGN, currency)}</td>
+                          <td className="py-2.5 px-4 text-right space-x-2">
+                            <button type="button" onClick={() => openEditRoom(u)} className="text-xs border rounded px-2.5 py-1 cursor-pointer">Edit</button>
+                            <button type="button" disabled={unitBusyId === u.id} onClick={() => void handleDeleteRoom(u)} className="text-xs border border-rose-300 bg-rose-50 text-rose-700 rounded px-2.5 py-1 cursor-pointer disabled:opacity-50">
+                              {unitBusyId === u.id ? 'Deleting...' : 'Delete'}
+                            </button>
+                          </td>
                         </tr>
                       );
                     })}
@@ -2413,13 +2585,48 @@ export default function AdminBookingsPage() {
                 <input type="text" value={menuDescription} onChange={(e) => setMenuDescription(e.target.value)} placeholder="Description" className="w-full border rounded px-3 py-2 text-sm" />
                 <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={menuAvailable} onChange={(e) => setMenuAvailable(e.target.checked)} /> Available</label>
                 {menuNotice ? <p className="text-xs text-emerald-700">{menuNotice}</p> : null}
-                <button type="submit" className="w-full bg-[#19191a] text-white text-xs font-semibold uppercase py-2.5 rounded cursor-pointer">Save Menu Item</button>
+                <div className="flex gap-2">
+                  <button type="submit" className="flex-1 bg-[#19191a] text-white text-xs font-semibold uppercase py-2.5 rounded cursor-pointer">
+                    {editingMenuId ? 'Update Menu Item' : 'Save Menu Item'}
+                  </button>
+                  {editingMenuId && (
+                    <button type="button" onClick={resetMenuForm} className="border text-xs font-semibold px-4 py-2.5 rounded cursor-pointer">
+                      Cancel
+                    </button>
+                  )}
+                </div>
               </form>
               <div className="lg:col-span-7 bg-white border rounded-xl divide-y">
                 {menuChartItems.map((item) => (
-                  <div key={item.id} className="p-4 flex justify-between items-center">
-                    <div><p className="font-semibold text-sm">{item.name}</p><p className="text-xs text-stone-500">{item.department} · {formatMoneyFromNGN(item.priceNGN, currency)}</p></div>
-                    <button type="button" onClick={() => { setEditingMenuId(item.id); setMenuName(item.name); setMenuDepartment(item.department); setMenuPriceNGN(String(item.priceNGN)); setMenuDescription(item.description); setMenuAvailable(item.isAvailable); }} className="text-xs border rounded px-2.5 py-1 cursor-pointer">Edit</button>
+                  <div key={item.id} className="p-4 flex justify-between items-center gap-3">
+                    <div>
+                      <p className="font-semibold text-sm">{item.name}</p>
+                      <p className="text-xs text-stone-500">{item.department} · {formatMoneyFromNGN(item.priceNGN, currency)}</p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingMenuId(item.id);
+                          setMenuName(item.name);
+                          setMenuDepartment(item.department);
+                          setMenuPriceNGN(String(item.priceNGN));
+                          setMenuDescription(item.description);
+                          setMenuAvailable(item.isAvailable);
+                        }}
+                        className="text-xs border rounded px-2.5 py-1 cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={menuBusyId === item.id}
+                        onClick={() => void handleDeleteMenuItem(item)}
+                        className="text-xs border border-rose-300 bg-rose-50 text-rose-700 rounded px-2.5 py-1 cursor-pointer disabled:opacity-50"
+                      >
+                        {menuBusyId === item.id ? 'Deleting...' : 'Delete'}
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2787,13 +2994,27 @@ export default function AdminBookingsPage() {
       </div>
 
       {selectedBooking && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div style={{ transform: `translate3d(${folioOffset.x}px, ${folioOffset.y}px, 0)` }} className="bg-white rounded-xl max-w-xl w-full shadow-2xl border overflow-hidden">
-            <div onPointerDown={handleFolioPointerDown} className={`bg-[#19191a] text-white px-5 py-3.5 flex justify-between items-center select-none touch-none ${isFolioDragging ? 'cursor-grabbing' : 'cursor-grab'}`}>
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
+          <div
+            ref={folioDialogRef}
+            style={{
+              transform: `translate3d(${folioOffset.x}px, ${folioOffset.y}px, 0)`,
+              ...(folioSize
+                ? {
+                    width: `${folioSize.width}px`,
+                    height: `${folioSize.height}px`,
+                    maxWidth: 'calc(100vw - 1rem)',
+                    maxHeight: 'calc(100vh - 1rem)',
+                  }
+                : {}),
+            }}
+            className="relative bg-white rounded-xl max-w-xl w-full shadow-2xl border overflow-y-auto flex flex-col"
+          >
+            <div onPointerDown={handleFolioPointerDown} className={`bg-[#19191a] text-white px-5 py-3.5 flex justify-between items-center select-none touch-none sticky top-0 z-10 ${isFolioDragging ? 'cursor-grabbing' : 'cursor-grab'}`}>
               <span className="font-mono text-sm font-bold">{selectedBooking.bookingReference}</span>
               <button type="button" onPointerDown={(e) => e.stopPropagation()} onClick={() => setSelectedBooking(null)} className="text-xl cursor-pointer">&times;</button>
             </div>
-            <div className="p-5 space-y-3 text-sm">
+            <div className="p-5 space-y-3 text-sm flex-1">
               <p><strong>Guest:</strong> {selectedBooking.guest.fullName}</p>
               <p><strong>Unit:</strong> {selectedBooking.unit.name} ({selectedBooking.unit.location})</p>
               <p><strong>Open Service Tickets:</strong> {openFolioTicketsCount}</p>
@@ -2805,6 +3026,14 @@ export default function AdminBookingsPage() {
                 <button type="button" onClick={() => setSelectedBooking(null)} className="bg-[#19191a] text-white rounded px-4 py-1.5 text-xs cursor-pointer">Close</button>
               </div>
               {folioCopiedMsg ? <p className="text-xs text-emerald-700">{folioCopiedMsg}</p> : null}
+            </div>
+            <div
+              onPointerDown={handleFolioResizePointerDown}
+              title="Drag corner to resize folio popup"
+              aria-label="Resize folio modal"
+              className="self-end sticky bottom-0 w-7 h-7 flex items-center justify-center bg-stone-200/90 hover:bg-[#dfa974] text-stone-700 hover:text-white rounded-tl-lg select-none touch-none cursor-nwse-resize"
+            >
+              &#8690;
             </div>
           </div>
         </div>

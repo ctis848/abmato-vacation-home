@@ -12,6 +12,7 @@ interface VerifyPaymentBody {
   gateway?: PaymentGateway;
   paymentReference?: string;
   bookingReference?: string;
+  unitId?: string;
   amountNGN?: number;
   transactionId?: string | number;
   guestName?: string;
@@ -33,6 +34,7 @@ interface FlutterwaveTxData {
   } | null;
   meta?: {
     bookingReference?: string | null;
+    unitId?: string | null;
     location?: string | null;
   } | null;
 }
@@ -269,6 +271,7 @@ export async function POST(request: NextRequest) {
     const logSource = body.source ?? 'VERIFY_CALLBACK';
     const resolvedBookingRef =
       body.bookingReference ?? tx.meta?.bookingReference ?? null;
+    const resolvedUnitId = body.unitId ?? tx.meta?.unitId ?? null;
     const resolvedLocation = body.location ?? tx.meta?.location ?? null;
     const resolvedGuestName = body.guestName ?? tx.customer?.name ?? null;
     const resolvedGuestEmail = body.guestEmail ?? tx.customer?.email ?? null;
@@ -277,6 +280,7 @@ export async function POST(request: NextRequest) {
       paymentReference,
       transactionId: finalTxId,
       bookingReference: resolvedBookingRef,
+      unitId: resolvedUnitId,
       amountNGN: settledAmountNGN,
       currency: 'NGN',
       channel: tx.payment_type ?? null,
