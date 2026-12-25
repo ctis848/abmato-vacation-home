@@ -1,6 +1,6 @@
 import type { RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
-import { ABMATO_LOCATIONS } from '@/data/properties';
+import { ABMATO_LOCATIONS, ABMATO_PROPERTIES } from '@/data/properties';
 import {
   LocationName,
   PropertyCategory,
@@ -19,7 +19,7 @@ const VALID_CATEGORIES: PropertyCategory[] = [
   'Beachfront Residence',
 ];
 
-const runtimeCatalog: PropertyUnit[] = [];
+const runtimeCatalog: PropertyUnit[] = [...ABMATO_PROPERTIES];
 
 interface UpsertPropertyUnitBody {
   id?: string;
@@ -274,7 +274,7 @@ async function tryLoadUnitsFromMySql(
          ORDER BY updated_at DESC`
       );
 
-      if (!Array.isArray(rows)) return null;
+      if (!Array.isArray(rows) || rows.length === 0) return null;
 
       const mapped: PropertyUnit[] = rows.map((rawRow) => {
         const row = rawRow as Record<string, unknown>;
@@ -340,7 +340,7 @@ export async function GET(request: NextRequest) {
 
   const dbUnits = await tryLoadUnitsFromMySql(locationParam);
   const baseUnits =
-    dbUnits !== null
+    dbUnits && dbUnits.length > 0
       ? dbUnits
       : locationParam && VALID_LOCATIONS.includes(locationParam as LocationName)
       ? runtimeCatalog.filter((u) => u.location === locationParam)
@@ -431,7 +431,7 @@ export async function POST(request: NextRequest) {
         : 'Hotel Suite';
 
     const dbUnits = await tryLoadUnitsFromMySql();
-    const existingUnit = (dbUnits ?? runtimeCatalog).find(
+    const existingUnit = (dbUnits && dbUnits.length > 0 ? dbUnits : runtimeCatalog).find(
       (u) =>
         (body.id && u.id === body.id) ||
         (u.location === location && u.unitCode.toUpperCase() === unitCode)

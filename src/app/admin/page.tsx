@@ -9,6 +9,7 @@ import {
   useGlobalStaffMessenger,
 } from '@/components/GlobalStaffMessengerProvider';
 import { FloatingInternalMessage } from '@/components/InternalMessengerToast';
+import { ABMATO_PROPERTIES } from '@/data/properties';
 import { formatMoneyFromNGN } from '@/lib/pricing';
 import {
   ALL_RBAC_PERMISSIONS,
@@ -615,7 +616,7 @@ export default function AdminBookingsPage() {
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [auditActionFilter, setAuditActionFilter] = useState<string>('ALL');
 
-  const [units, setUnits] = useState<PropertyUnit[]>([]);
+  const [units, setUnits] = useState<PropertyUnit[]>(ABMATO_PROPERTIES);
   const [editingUnitId, setEditingUnitId] = useState<string | null>(null);
   const [newLocation, setNewLocation] = useState<LocationName>('Abuja');
   const [newApartmentName, setNewApartmentName] = useState<string>('Abmato Abuja');
@@ -822,7 +823,7 @@ export default function AdminBookingsPage() {
       const res = await fetchWithTimeout('/api/properties', { cache: 'no-store' });
       if (res.ok) {
         const data = await res.json();
-        if (Array.isArray(data.units)) {
+        if (Array.isArray(data.units) && data.units.length > 0) {
           setUnits(data.units as PropertyUnit[]);
         }
       }
