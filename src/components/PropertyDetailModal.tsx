@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { CurrencyCode, PropertyUnit } from '@/types/booking';
 import { formatMoneyFromNGN } from '@/lib/pricing';
 
@@ -8,16 +8,39 @@ interface PropertyDetailModalProps {
   unit: PropertyUnit | null;
   currency: CurrencyCode;
   onClose: () => void;
+  onBackHome?: () => void;
   onProceedToBooking: (unit: PropertyUnit) => void;
+}
+
+function getEffectiveAmenities(unit: PropertyUnit): string[] {
+  const base = Array.isArray(unit.amenities) ? [...unit.amenities] : [];
+  const label = `${unit.name} ${unit.apartmentName ?? ''} ${unit.location}`.toLowerCase();
+  const isLagosCanadaOrAmerican =
+    label.includes('lagos') &&
+    (label.includes('canada') || label.includes('american'));
+
+  if (
+    isLagosCanadaOrAmerican &&
+    !base.some((a) => a.toLowerCase().includes('ps5'))
+  ) {
+    base.push('PS5');
+  }
+  return base;
 }
 
 export default function PropertyDetailModal({
   unit,
   currency,
   onClose,
+  onBackHome,
   onProceedToBooking,
 }: PropertyDetailModalProps) {
   const [activeImageIndex, setActiveImageIndex] = useState<number>(0);
+
+  const displayedAmenities = useMemo(
+    () => (unit ? getEffectiveAmenities(unit) : []),
+    [unit]
+  );
 
   if (!unit) return null;
 
@@ -25,11 +48,20 @@ export default function PropertyDetailModal({
     unit.gallery && unit.gallery.length > 0 ? unit.gallery : [unit.heroImage];
   const currentImage = images[activeImageIndex] ?? unit.heroImage;
 
+  const handleBackHome = () => {
+    if (onBackHome) {
+      onBackHome();
+    } else {
+      onClose();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
       <div className="bg-white rounded-xl max-w-4xl w-full shadow-2xl border border-stone-200 overflow-hidden my-8">
         {/* Top Bar */}
-        <div className="bg-[#19191a] text-white px-6 py-4 flex items-center justify-between">
+        <div className="bg-[#19191a] text-white px-6 py-4 flex items-center justify-between gap-4">
           <div>
             <span className="text-[11px] uppercase tracking-[0.2em] text-[#dfa974] font-semibold">
               {unit.category} &bull; {unit.unitCode}
@@ -39,14 +71,24 @@ export default function PropertyDetailModal({
             </h2>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-stone-300 hover:text-white text-2xl leading-none px-2"
-            aria-label="Close property details"
-          >
-            &times;
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={handleBackHome}
+              className="text-xs font-semibold uppercase tracking-wider px-3 py-1.5 rounded border border-white/25 hover:border-[#dfa974] hover:text-[#dfa974] transition cursor-pointer"
+            >
+              &larr; Back to Home
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-stone-300 hover:text-white text-2xl leading-none px-2 cursor-pointer"
+              aria-label="Close property details"
+            >
+              &times;
+            </button>
+          </div>
         </div>
 
         <div className="p-6 sm:p-8 space-y-6">
@@ -73,7 +115,7 @@ export default function PropertyDetailModal({
                       key={`${imgSrc}-${idx}`}
                       type="button"
                       onClick={() => setActiveImageIndex(idx)}
-                      className={`relative h-16 w-24 rounded-lg overflow-hidden border-2 shrink-0 transition ${
+                      className={`relative h-16 w-24 rounded-lg overflow-hidden border-2 shrink-0 transition cursor-pointer ${
                         selected
                           ? 'border-[#dfa974] ring-1 ring-[#dfa974]'
                           : 'border-transparent opacity-70 hover:opacity-100'
@@ -126,7 +168,7 @@ export default function PropertyDetailModal({
                   Included Amenities
                 </h4>
                 <ul className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-sm text-stone-700">
-                  {unit.amenities.map((amenity) => (
+                  {displayedAmenities.map((amenity) => (
                     <li key={amenity} className="flex items-center gap-2">
                       <span className="text-[#dfa974] font-bold">&bull;</span>
                       <span>{amenity}</span>
@@ -181,13 +223,23 @@ export default function PropertyDetailModal({
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={() => onProceedToBooking(unit)}
-                className="w-full bg-[#dfa974] hover:bg-[#c9925c] text-white font-semibold text-xs uppercase tracking-widest py-3.5 rounded transition shadow-sm"
-              >
-                Proceed to Booking &amp; Payment
-              </button>
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => onProceedToBooking(unit)}
+                  className="w-full bg-[#dfa974] hover:bg-[#c9925c] text-white font-semibold text-xs uppercase tracking-widest py-3.5 rounded transition shadow-sm cursor-pointer"
+                >
+                  Proceed to Booking &amp; Payment
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleBackHome}
+                  className="w-full border border-stone-300 bg-white hover:bg-stone-100 text-stone-700 font-semibold text-xs uppercase tracking-widest py-2.5 rounded transition cursor-pointer"
+                >
+                  &larr; Back to Home
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -1,10 +1,29 @@
+import type { RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
-import { InventoryItem, LocationName, StaffRole } from '@/types/booking';
-import { createMySqlConnection } from '@/lib/db';
+import { createMySqlConnection, getMySqlPool } from '@/lib/db';
 import { hasPermission } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
+import {
+  ADMIN_SESSION_COOKIE,
+  verifyAdminSessionToken,
+} from '@/lib/pms/adminAuth';
+import {
+  isActiveTenantBranch,
+  resolveTenantContext,
+} from '@/lib/tenant-context';
+import type { InventoryItem, LocationName, StaffRole } from '@/types/booking';
 
-const VALID_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
+type DbExecutor = {
+  query: <R extends RowDataPacket[]>(
+    sql: string,
+    params?: ReadonlyArray<unknown>
+  ) => Promise<[R, unknown]>;
+  execute: (
+    sql: string,
+    params?: ReadonlyArray<unknown>
+  ) => Promise<unknown>;
+};
+
 const VALID_DEPARTMENTS: InventoryItem['department'][] = [
   'Kitchen',
   'Bar',
@@ -12,7 +31,7 @@ const VALID_DEPARTMENTS: InventoryItem['department'][] = [
   'Maintenance',
 ];
 
-const inventoryStore: InventoryItem[] = [
+const DEFAULT_SEED_INVENTORY: InventoryItem[] = [
   {
     id: 'INV-ABJ-001',
     sku: 'ABM-INV-RICE-25',
@@ -48,26 +67,59 @@ const inventoryStore: InventoryItem[] = [
   },
 ];
 
+const inventoryStoreByTenant = new Map<string, InventoryItem[]>();
+
+function getTenantInventoryStore(tenantId: string): InventoryItem[] {
+  const existing = inventoryStoreByTenant.get(tenantId);
+  if (existing) return existing;
+  const seeded =
+    tenantId === 'ten_abmato'
+      ? DEFAULT_SEED_INVENTORY.map((item) => ({ ...item }))
+      : [];
+  inventoryStoreByTenant.set(tenantId, seeded);
+  return seeded;
+}
+
+function toIsoString(val: unknown): string {
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === 'string' && val.trim()) return val;
+  return new Date().toISOString();
+}
+
+async function withDb<T>(fn: (exec: DbExecutor) => Promise<T>): Promise<T | null> {
+  const pool = getMySqlPool();
+  if (pool) {
+    return fn(pool as unknown as DbExecutor);
+  }
+  const conn = await createMySqlConnection();
+  if (!conn) return null;
+  try {
+    return await fn(conn as unknown as DbExecutor);
+  } finally {
+    await conn.end();
+  }
+}
+
 async function tryPersistInventoryToMySql(
+  tenantId: string,
   item: InventoryItem
 ): Promise<boolean> {
-  try {
-    const conn = await createMySqlConnection();
-    if (!conn) return false;
-
+  const res = await withDb(async (exec) => {
     try {
-      await conn.execute(
+      await exec.execute(
         `INSERT INTO inventory_items (
-          id, sku, name, department, location, quantity, reorder_level, unit_label
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          id, tenant_id, sku, name, department, location, quantity, reorder_level, unit_label
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
           name = VALUES(name),
           department = VALUES(department),
+          location = VALUES(location),
           quantity = VALUES(quantity),
           reorder_level = VALUES(reorder_level),
           unit_label = VALUES(unit_label)`,
         [
           item.id,
+          tenantId,
           item.sku,
           item.name,
           item.department,
@@ -78,80 +130,98 @@ async function tryPersistInventoryToMySql(
         ]
       );
       return true;
-    } finally {
-      await conn.end();
+    } catch {
+      return false;
     }
-  } catch {
-    return false;
-  }
+  });
+  return Boolean(res);
 }
 
 async function tryLoadInventoryFromMySql(
+  tenantId: string,
   loc?: string
 ): Promise<InventoryItem[] | null> {
-  try {
-    const conn = await createMySqlConnection();
-    if (!conn) return null;
-
+  return withDb(async (exec) => {
     try {
-      const hasLoc = loc && VALID_LOCATIONS.includes(loc as LocationName);
-      const [rows] = hasLoc
-        ? await conn.execute(
-            `SELECT id, sku, name, department, location, quantity, reorder_level, unit_label, updated_at
-             FROM inventory_items
-             WHERE location = ?
-             ORDER BY updated_at DESC`,
-            [loc]
-          )
-        : await conn.execute(
-            `SELECT id, sku, name, department, location, quantity, reorder_level, unit_label, updated_at
-             FROM inventory_items
-             ORDER BY updated_at DESC`
-          );
-
+      const hasLoc = Boolean(loc && loc.trim());
+      const sql = hasLoc
+        ? `SELECT id, sku, name, department, location, quantity, reorder_level, unit_label, updated_at
+           FROM inventory_items
+           WHERE tenant_id = ? AND LOWER(location) = LOWER(?)
+           ORDER BY updated_at DESC`
+        : `SELECT id, sku, name, department, location, quantity, reorder_level, unit_label, updated_at
+           FROM inventory_items
+           WHERE tenant_id = ?
+           ORDER BY updated_at DESC`;
+      const params = hasLoc ? [tenantId, loc!.trim()] : [tenantId];
+      const [rows] = await exec.query<RowDataPacket[]>(sql, params);
       if (!Array.isArray(rows) || rows.length === 0) return null;
 
-      return rows.map((rawRow) => {
-        const row = rawRow as Record<string, unknown>;
-        return {
-          id: String(row.id),
-          sku: String(row.sku),
-          name: String(row.name),
-          department: String(row.department) as InventoryItem['department'],
-          location: String(row.location) as LocationName,
-          quantity: Number(row.quantity),
-          reorderLevel: Number(row.reorder_level),
-          unitLabel: String(row.unit_label),
-          updatedAt:
-            row.updated_at instanceof Date
-              ? row.updated_at.toISOString()
-              : String(row.updated_at),
-        };
-      });
-    } finally {
-      await conn.end();
+      return rows.map((row) => ({
+        id: String(row.id),
+        sku: String(row.sku),
+        name: String(row.name),
+        department: String(
+          row.department ?? 'Housekeeping'
+        ) as InventoryItem['department'],
+        location: String(row.location ?? 'Abuja') as LocationName,
+        quantity: Number(row.quantity ?? 0),
+        reorderLevel: Number(row.reorder_level ?? 0),
+        unitLabel: String(row.unit_label ?? 'units'),
+        updatedAt: toIsoString(row.updated_at),
+      }));
+    } catch {
+      return null;
     }
-  } catch {
-    return null;
-  }
+  });
 }
 
 export async function GET(request: NextRequest) {
-  const { searchParams } = new URL(request.url);
-  const loc = searchParams.get('location')?.trim();
+  const token = request.cookies.get(ADMIN_SESSION_COOKIE)?.value;
+  const session = await verifyAdminSessionToken(token);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Unauthorized: staff session required.' },
+      { status: 401 }
+    );
+  }
 
-  const dbItems = await tryLoadInventoryFromMySql(loc);
-  const items =
-    dbItems && dbItems.length > 0
-      ? dbItems
-      : loc && VALID_LOCATIONS.includes(loc as LocationName)
-      ? inventoryStore.filter((i) => i.location === loc)
-      : inventoryStore;
+  const sessionRole = session.role as StaffRole;
+  if (!hasPermission(sessionRole, 'MANAGE_INVENTORY')) {
+    return NextResponse.json(
+      { error: 'Forbidden: insufficient privileges to view inventory.' },
+      { status: 403 }
+    );
+  }
+
+  const ctx = await resolveTenantContext(request);
+  const tenantId = ctx?.tenant.id ?? 'ten_abmato';
+  const loc = new URL(request.url).searchParams.get('location')?.trim() || '';
+
+  const dbItems = await tryLoadInventoryFromMySql(tenantId, loc || undefined);
+  if (dbItems) {
+    return NextResponse.json(
+      {
+        tenantId,
+        count: dbItems.length,
+        items: dbItems,
+        persistedToDatabase: true,
+      },
+      { status: 200 }
+    );
+  }
+
+  const store = getTenantInventoryStore(tenantId);
+  const items = loc
+    ? store.filter((i) => i.location.toLowerCase() === loc.toLowerCase())
+    : store;
 
   return NextResponse.json(
     {
+      tenantId,
       count: items.length,
       items,
+      persistedToDatabase: false,
     },
     { status: 200 }
   );
@@ -159,6 +229,15 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const token = request.cookies.get(ADMIN_SESSION_COOKIE)?.value;
+    const session = await verifyAdminSessionToken(token);
+    if (!session) {
+      return NextResponse.json(
+        { error: 'Unauthorized: valid staff session required.' },
+        { status: 401 }
+      );
+    }
+
     const body = (await request.json()) as {
       sku?: string;
       name?: string;
@@ -167,21 +246,19 @@ export async function POST(request: NextRequest) {
       quantity?: number;
       reorderLevel?: number;
       unitLabel?: string;
-      actorEmail?: string;
-      actorRole?: StaffRole;
     };
 
-    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
-    const actorRole = body.actorRole;
+    const actorEmail = session.email;
+    const verifiedRole = session.role as StaffRole;
 
-    if (!hasPermission(actorRole, 'MANAGE_INVENTORY') || !actorRole) {
+    if (!hasPermission(verifiedRole, 'MANAGE_INVENTORY')) {
       recordAuditLog({
         actorEmail,
-        actorRole: actorRole ?? 'SYSTEM',
+        actorRole: verifiedRole,
         action: 'RBAC_DENIED_INVENTORY',
         entityType: 'INVENTORY',
         entityId: body.sku?.trim().toUpperCase() || 'INV-ITEM',
-        details: `Blocked inventory modification by role ${actorRole ?? 'NONE'}.`,
+        details: `Blocked inventory modification by role ${verifiedRole}.`,
       });
       return NextResponse.json(
         {
@@ -192,13 +269,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const verifiedRole: StaffRole = actorRole;
+    const ctx = await resolveTenantContext(request);
+    const tenantId = ctx?.tenant.id ?? 'ten_abmato';
 
     const sku = body.sku?.trim().toUpperCase() ?? '';
     const name = body.name?.trim() ?? '';
     const quantity = Number(body.quantity ?? 0);
     const reorderLevel = Math.max(0, Number(body.reorderLevel ?? 5));
-    const location = body.location;
+    const location = (body.location?.trim() || 'Abuja') as LocationName;
     const department = body.department;
 
     if (!sku || !name || !Number.isFinite(quantity) || quantity < 0) {
@@ -208,9 +286,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!location || !VALID_LOCATIONS.includes(location)) {
+    const branchValid = await isActiveTenantBranch(tenantId, location);
+    if (!branchValid) {
       return NextResponse.json(
-        { error: 'Location must be Abuja, Lagos, or Ogbomoso.' },
+        {
+          error: `Location "${location}" is not an active branch for ${tenantId}.`,
+        },
         { status: 400 }
       );
     }
@@ -220,23 +301,28 @@ export async function POST(request: NextRequest) {
         ? department
         : 'Housekeeping';
 
-    const existingIdx = inventoryStore.findIndex(
-      (i) => i.sku.toUpperCase() === sku && i.location === location
+    const store = getTenantInventoryStore(tenantId);
+    const existingIdx = store.findIndex(
+      (i) =>
+        i.sku.toUpperCase() === sku &&
+        i.location.toLowerCase() === location.toLowerCase()
     );
 
     if (existingIdx >= 0) {
       const updated: InventoryItem = {
-        ...inventoryStore[existingIdx],
+        ...store[existingIdx],
         name,
         department: dept,
         quantity: Math.round(quantity),
         reorderLevel: Math.round(reorderLevel),
-        unitLabel:
-          body.unitLabel?.trim() || inventoryStore[existingIdx].unitLabel,
+        unitLabel: body.unitLabel?.trim() || store[existingIdx].unitLabel,
         updatedAt: new Date().toISOString(),
       };
-      const persistedToDatabase = await tryPersistInventoryToMySql(updated);
-      inventoryStore[existingIdx] = updated;
+      const persistedToDatabase = await tryPersistInventoryToMySql(
+        tenantId,
+        updated
+      );
+      store[existingIdx] = updated;
 
       recordAuditLog({
         actorEmail,
@@ -244,12 +330,13 @@ export async function POST(request: NextRequest) {
         action: 'INVENTORY_UPDATED',
         entityType: 'INVENTORY',
         entityId: updated.sku,
-        details: `Updated ${updated.name} (${updated.location}) stock to ${updated.quantity} ${updated.unitLabel}.`,
+        details: `[tenant:${tenantId}] Updated ${updated.name} (${updated.location}) stock to ${updated.quantity} ${updated.unitLabel}.`,
       });
 
       return NextResponse.json(
         {
           message: 'Inventory stock updated.',
+          tenantId,
           persistedToDatabase,
           item: updated,
         },
@@ -258,7 +345,7 @@ export async function POST(request: NextRequest) {
     }
 
     const created: InventoryItem = {
-      id: `INV-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+      id: `INV-${tenantId}-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
       sku,
       name,
       department: dept,
@@ -269,8 +356,11 @@ export async function POST(request: NextRequest) {
       updatedAt: new Date().toISOString(),
     };
 
-    const persistedToDatabase = await tryPersistInventoryToMySql(created);
-    inventoryStore.unshift(created);
+    const persistedToDatabase = await tryPersistInventoryToMySql(
+      tenantId,
+      created
+    );
+    store.unshift(created);
 
     recordAuditLog({
       actorEmail,
@@ -278,12 +368,13 @@ export async function POST(request: NextRequest) {
       action: 'INVENTORY_ITEM_ADDED',
       entityType: 'INVENTORY',
       entityId: created.sku,
-      details: `Added ${created.name} (${created.quantity} ${created.unitLabel}) in ${created.location}.`,
+      details: `[tenant:${tenantId}] Added ${created.name} (${created.quantity} ${created.unitLabel}) in ${created.location}.`,
     });
 
     return NextResponse.json(
       {
         message: 'Inventory item added.',
+        tenantId,
         persistedToDatabase,
         item: created,
       },

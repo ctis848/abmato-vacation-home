@@ -68,22 +68,70 @@ export const CONFIGURABLE_STAFF_ROLES: Exclude<StaffRole, 'SUPER_ADMIN'>[] = [
   'HOUSEKEEPING',
 ];
 
-let runtimeRolePermissions: Record<StaffRole, RbacPermission[]> = {
+export const DEFAULT_ROLE_PERMISSIONS: Record<StaffRole, RbacPermission[]> = {
   SUPER_ADMIN: [...ALL_RBAC_PERMISSIONS],
   CEO: [...ALL_RBAC_PERMISSIONS],
-  ADMIN: [],
-  MANAGER: [],
-  ACCOUNTANT: [],
-  AUDIT: [],
-  RECEPTIONIST: [],
-  KITCHEN_BAR_STAFF: [],
-  HOUSEKEEPING: [],
+  ADMIN: [...ALL_RBAC_PERMISSIONS],
+  MANAGER: [
+    'MANAGE_INVENTORY',
+    'MANAGE_PROPERTIES',
+    'MANAGE_SERVICE_REQUESTS',
+    'MANAGE_MENU_CHART',
+    'VIEW_AUDIT_LOGS',
+    'TAB_ROOMS',
+    'TAB_INVENTORY',
+    'TAB_BOOKINGS',
+    'TAB_SERVICE',
+    'TAB_MENU_CHART',
+    'TAB_PURCHASE',
+    'TAB_AUDIT',
+  ],
+  ACCOUNTANT: [
+    'MANAGE_FX_RATES',
+    'VIEW_AUDIT_LOGS',
+    'TAB_FX',
+    'TAB_BOOKINGS',
+    'TAB_PURCHASE',
+    'TAB_AUDIT',
+  ],
+  AUDIT: ['VIEW_AUDIT_LOGS', 'TAB_AUDIT'],
+  RECEPTIONIST: [
+    'MANAGE_INVENTORY',
+    'MANAGE_SERVICE_REQUESTS',
+    'VIEW_AUDIT_LOGS',
+    'TAB_BOOKINGS',
+    'TAB_SERVICE',
+    'TAB_INVENTORY',
+  ],
+  KITCHEN_BAR_STAFF: [
+    'MANAGE_INVENTORY',
+    'MANAGE_SERVICE_REQUESTS',
+    'MANAGE_MENU_CHART',
+    'TAB_SERVICE',
+    'TAB_MENU_CHART',
+    'TAB_INVENTORY',
+  ],
+  HOUSEKEEPING: [
+    'MANAGE_INVENTORY',
+    'MANAGE_SERVICE_REQUESTS',
+    'TAB_SERVICE',
+    'TAB_INVENTORY',
+  ],
 };
 
-export function getRolePermissionsMatrix(): Record<
-  StaffRole,
-  RbacPermission[]
-> {
+let runtimeRolePermissions: Record<StaffRole, RbacPermission[]> = {
+  SUPER_ADMIN: [...DEFAULT_ROLE_PERMISSIONS.SUPER_ADMIN],
+  CEO: [...DEFAULT_ROLE_PERMISSIONS.CEO],
+  ADMIN: [...DEFAULT_ROLE_PERMISSIONS.ADMIN],
+  MANAGER: [...DEFAULT_ROLE_PERMISSIONS.MANAGER],
+  ACCOUNTANT: [...DEFAULT_ROLE_PERMISSIONS.ACCOUNTANT],
+  AUDIT: [...DEFAULT_ROLE_PERMISSIONS.AUDIT],
+  RECEPTIONIST: [...DEFAULT_ROLE_PERMISSIONS.RECEPTIONIST],
+  KITCHEN_BAR_STAFF: [...DEFAULT_ROLE_PERMISSIONS.KITCHEN_BAR_STAFF],
+  HOUSEKEEPING: [...DEFAULT_ROLE_PERMISSIONS.HOUSEKEEPING],
+};
+
+export function getRolePermissionsMatrix(): Record<StaffRole, RbacPermission[]> {
   return {
     SUPER_ADMIN: [...ALL_RBAC_PERMISSIONS],
     CEO: [...runtimeRolePermissions.CEO],

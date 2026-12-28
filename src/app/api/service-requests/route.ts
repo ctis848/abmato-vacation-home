@@ -1,3 +1,4 @@
+import type { RowDataPacket } from 'mysql2/promise';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   HospitalityServiceRequest,
@@ -6,56 +7,83 @@ import {
   ServiceDepartment,
   StaffRole,
 } from '@/types/booking';
-import { createMySqlConnection } from '@/lib/db';
+import { createMySqlConnection, getMySqlPool } from '@/lib/db';
 import { hasPermission } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
 import { addServiceChargeToBooking } from '@/app/api/bookings/[reference]/route';
+import {
+  ADMIN_SESSION_COOKIE,
+  verifyAdminSessionToken,
+} from '@/lib/pms/adminAuth';
+import {
+  isActiveTenantBranch,
+  resolveTenantContext,
+} from '@/lib/tenant-context';
 
-const VALID_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
+type DbExecutor = {
+  query: <R extends RowDataPacket[]>(
+    sql: string,
+    params?: ReadonlyArray<unknown>
+  ) => Promise<[R, unknown]>;
+  execute: (
+    sql: string,
+    params?: ReadonlyArray<unknown>
+  ) => Promise<unknown>;
+};
+
 const VALID_DEPARTMENTS: ServiceDepartment[] = [
   'Room Service',
   'Bar',
   'Kitchen',
 ];
 
-const serviceRequestsStore: HospitalityServiceRequest[] = [];
+const serviceRequestsByTenant = new Map<string, HospitalityServiceRequest[]>();
 
-async function ensureServiceRequestsTable(
-  conn: Awaited<ReturnType<typeof createMySqlConnection>>
-): Promise<void> {
-  if (!conn) return;
-  await conn.execute(`
-    CREATE TABLE IF NOT EXISTS service_requests (
-      request_id VARCHAR(64) PRIMARY KEY,
-      location VARCHAR(32) NOT NULL,
-      room_or_apartment VARCHAR(191) NOT NULL,
-      booking_reference VARCHAR(64) NULL,
-      guest_name VARCHAR(160) NOT NULL,
-      department VARCHAR(32) NOT NULL,
-      items_summary TEXT NOT NULL,
-      estimated_total_ngn INT NOT NULL DEFAULT 0,
-      payment_mode VARCHAR(32) NOT NULL DEFAULT 'BILL_TO_ROOM',
-      billed_to_guest_bill TINYINT(1) NOT NULL DEFAULT 1,
-      payment_reference VARCHAR(128) NULL,
-      notes TEXT NULL,
-      status VARCHAR(32) NOT NULL DEFAULT 'RECEIVED',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
+function getTenantServiceRequestsStore(
+  tenantId: string
+): HospitalityServiceRequest[] {
+  const existing = serviceRequestsByTenant.get(tenantId);
+  if (existing) return existing;
+  const created: HospitalityServiceRequest[] = [];
+  serviceRequestsByTenant.set(tenantId, created);
+  return created;
 }
 
-async function notifyKitchenAndFrontdeskInMySql(params: {
-  requestId: string;
-  location: LocationName;
-  roomOrApartment: string;
-  guestName: string;
-  department: ServiceDepartment;
-  itemsSummary: string;
-  estimatedTotalNGN: number;
-  paymentMode: MenuPaymentMode;
-  billedToGuestBill: boolean;
-  paymentReference?: string;
-}): Promise<void> {
+function toIsoString(val: unknown): string {
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === 'string' && val.trim()) return val;
+  return new Date().toISOString();
+}
+
+async function withDb<T>(fn: (exec: DbExecutor) => Promise<T>): Promise<T | null> {
+  const pool = getMySqlPool();
+  if (pool) {
+    return fn(pool as unknown as DbExecutor);
+  }
+  const conn = await createMySqlConnection();
+  if (!conn) return null;
+  try {
+    return await fn(conn as unknown as DbExecutor);
+  } finally {
+    await conn.end();
+  }
+}
+
+async function notifyKitchenAndFrontdeskInMySql(
+  tenantId: string,
+  params: {
+    requestId: string;
+    location: LocationName;
+    roomOrApartment: string;
+    guestName: string;
+    department: ServiceDepartment;
+    itemsSummary: string;
+    estimatedTotalNGN: number;
+    paymentMode: MenuPaymentMode;
+    billedToGuestBill: boolean;
+    paymentReference?: string;
+  }
+): Promise<void> {
   const payLabel =
     params.paymentMode === 'PAID_UPFRONT'
       ? `PAID DURING REQUEST${
@@ -67,16 +95,15 @@ async function notifyKitchenAndFrontdeskInMySql(params: {
 
   const alertBody = `[KITCHEN & FRONTDESK ALERT • ${params.requestId}] ${params.department} request for ${params.guestName} (${params.roomOrApartment}) at ${params.location}: ${params.itemsSummary}. Billing: ${payLabel}.`;
 
-  try {
-    const conn = await createMySqlConnection();
-    if (!conn) return;
+  await withDb(async (exec) => {
     try {
-      await conn.execute(
+      await exec.execute(
         `INSERT INTO internal_messages (
-          id, sender_email, sender_name, sender_role, recipient_email, location, subject, body
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, tenant_id, sender_email, sender_name, sender_role, recipient_email, location, subject, body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           `ALERT-${params.requestId}`,
+          tenantId,
           'system@abmatos.com',
           'Guest Menu Dispatch (Kitchen & Frontdesk)',
           'SYSTEM',
@@ -86,31 +113,27 @@ async function notifyKitchenAndFrontdeskInMySql(params: {
           alertBody,
         ]
       );
-    } finally {
-      await conn.end();
+    } catch {
+      // Keep non-blocking
     }
-  } catch {
-    // Keep non-blocking
-  }
+  });
 }
 
 async function tryPersistNewServiceRequestToMySql(
+  tenantId: string,
   req: HospitalityServiceRequest
 ): Promise<boolean> {
-  try {
-    const conn = await createMySqlConnection();
-    if (!conn) return false;
-
+  const res = await withDb(async (exec) => {
     try {
-      await ensureServiceRequestsTable(conn);
-      await conn.execute(
+      await exec.execute(
         `INSERT INTO service_requests (
-          request_id, location, room_or_apartment, booking_reference,
+          request_id, tenant_id, location, room_or_apartment, booking_reference,
           guest_name, department, items_summary, estimated_total_ngn,
           payment_mode, billed_to_guest_bill, payment_reference, notes, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           req.requestId,
+          tenantId,
           req.location,
           req.roomOrApartment,
           req.bookingReference ?? null,
@@ -126,53 +149,47 @@ async function tryPersistNewServiceRequestToMySql(
         ]
       );
       return true;
-    } finally {
-      await conn.end();
+    } catch {
+      return false;
     }
-  } catch {
-    return false;
-  }
+  });
+  return Boolean(res);
 }
 
 async function tryUpdateServiceStatusInMySql(
+  tenantId: string,
   requestId: string,
   status: HospitalityServiceRequest['status']
 ): Promise<boolean> {
-  try {
-    const conn = await createMySqlConnection();
-    if (!conn) return false;
-
+  const res = await withDb(async (exec) => {
     try {
-      await ensureServiceRequestsTable(conn);
-      await conn.execute(
-        `UPDATE service_requests SET status = ? WHERE request_id = ?`,
-        [status, requestId]
+      await exec.execute(
+        `UPDATE service_requests
+         SET status = ?
+         WHERE tenant_id = ? AND request_id = ?`,
+        [status, tenantId, requestId]
       );
       return true;
-    } finally {
-      await conn.end();
+    } catch {
+      return false;
     }
-  } catch {
-    return false;
-  }
+  });
+  return Boolean(res);
 }
 
 async function tryLoadServiceRequestsFromMySql(
+  tenantId: string,
   loc?: string,
   dept?: string
 ): Promise<HospitalityServiceRequest[] | null> {
-  try {
-    const conn = await createMySqlConnection();
-    if (!conn) return null;
-
+  return withDb(async (exec) => {
     try {
-      await ensureServiceRequestsTable(conn);
-      const conditions: string[] = [];
-      const params: string[] = [];
+      const conditions: string[] = ['tenant_id = ?'];
+      const params: unknown[] = [tenantId];
 
-      if (loc && VALID_LOCATIONS.includes(loc as LocationName)) {
-        conditions.push('location = ?');
-        params.push(loc);
+      if (loc && loc.trim()) {
+        conditions.push('LOWER(location) = LOWER(?)');
+        params.push(loc.trim());
       }
 
       if (dept && VALID_DEPARTMENTS.includes(dept as ServiceDepartment)) {
@@ -180,24 +197,20 @@ async function tryLoadServiceRequestsFromMySql(
         params.push(dept);
       }
 
-      const whereClause =
-        conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-
-      const [rows] = await conn.execute(
+      const [rows] = await exec.query<RowDataPacket[]>(
         `SELECT request_id, location, room_or_apartment, booking_reference,
                 guest_name, department, items_summary, estimated_total_ngn,
                 payment_mode, billed_to_guest_bill, payment_reference,
                 notes, status, created_at
          FROM service_requests
-         ${whereClause}
+         WHERE ${conditions.join(' AND ')}
          ORDER BY created_at DESC`,
         params
       );
 
       if (!Array.isArray(rows)) return null;
 
-      return rows.map((rawRow) => {
-        const row = rawRow as Record<string, unknown>;
+      return rows.map((row) => {
         const paymentMode = (
           row.payment_mode ? String(row.payment_mode) : 'BILL_TO_ROOM'
         ) as MenuPaymentMode;
@@ -217,7 +230,7 @@ async function tryLoadServiceRequestsFromMySql(
           guestName: String(row.guest_name),
           department: String(row.department) as ServiceDepartment,
           itemsSummary: String(row.items_summary),
-          estimatedTotalNGN: Number(row.estimated_total_ngn),
+          estimatedTotalNGN: Number(row.estimated_total_ngn ?? 0),
           paymentMode,
           billedToGuestBill,
           paymentReference: row.payment_reference
@@ -226,35 +239,35 @@ async function tryLoadServiceRequestsFromMySql(
           notifiedDepartments: ['Kitchen', 'Frontdesk'],
           notes: row.notes ? String(row.notes) : undefined,
           status: String(row.status) as HospitalityServiceRequest['status'],
-          createdAt:
-            row.created_at instanceof Date
-              ? row.created_at.toISOString()
-              : String(row.created_at),
+          createdAt: toIsoString(row.created_at),
         };
       });
-    } finally {
-      await conn.end();
+    } catch {
+      return null;
     }
-  } catch {
-    return null;
-  }
+  });
 }
 
 export async function GET(request: NextRequest) {
-  const { searchParams } = new URL(request.url);
-  const loc = searchParams.get('location')?.trim();
-  const dept = searchParams.get('department')?.trim();
+  const ctx = await resolveTenantContext(request);
+  const tenantId = ctx?.tenant.id ?? 'ten_abmato';
 
-  const dbRequests = await tryLoadServiceRequestsFromMySql(loc, dept);
+  const { searchParams } = new URL(request.url);
+  const loc = searchParams.get('location')?.trim() || '';
+  const dept = searchParams.get('department')?.trim() || '';
+
+  const dbRequests = await tryLoadServiceRequestsFromMySql(
+    tenantId,
+    loc || undefined,
+    dept || undefined
+  );
+
+  const store = getTenantServiceRequestsStore(tenantId);
   const filtered =
     dbRequests !== null
       ? dbRequests
-      : serviceRequestsStore.filter((item) => {
-          if (
-            loc &&
-            VALID_LOCATIONS.includes(loc as LocationName) &&
-            item.location !== loc
-          ) {
+      : store.filter((item) => {
+          if (loc && item.location.toLowerCase() !== loc.toLowerCase()) {
             return false;
           }
           if (
@@ -269,6 +282,7 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json(
     {
+      tenantId,
       count: filtered.length,
       requests: filtered,
     },
@@ -278,6 +292,9 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const ctx = await resolveTenantContext(request);
+    const tenantId = ctx?.tenant.id ?? 'ten_abmato';
+
     const body = (await request.json()) as {
       location?: LocationName;
       roomOrApartment?: string;
@@ -291,12 +308,14 @@ export async function POST(request: NextRequest) {
       notes?: string;
     };
 
-    const location = body.location;
+    const location = body.location?.trim() as LocationName | undefined;
     const department = body.department;
 
-    if (!location || !VALID_LOCATIONS.includes(location)) {
+    if (!location || !(await isActiveTenantBranch(tenantId, location))) {
       return NextResponse.json(
-        { error: 'Location must be Abuja, Lagos, or Ogbomoso.' },
+        {
+          error: `Location "${location ?? ''}" is not an active branch for ${tenantId}.`,
+        },
         { status: 400 }
       );
     }
@@ -360,8 +379,11 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const persistedToDatabase = await tryPersistNewServiceRequestToMySql(created);
-    await notifyKitchenAndFrontdeskInMySql({
+    const persistedToDatabase = await tryPersistNewServiceRequestToMySql(
+      tenantId,
+      created
+    );
+    await notifyKitchenAndFrontdeskInMySql(tenantId, {
       requestId: created.requestId,
       location,
       roomOrApartment,
@@ -374,7 +396,8 @@ export async function POST(request: NextRequest) {
       paymentReference: created.paymentReference,
     });
 
-    serviceRequestsStore.unshift(created);
+    const store = getTenantServiceRequestsStore(tenantId);
+    store.unshift(created);
 
     recordAuditLog({
       actorEmail: guestName,
@@ -382,7 +405,7 @@ export async function POST(request: NextRequest) {
       action: 'SERVICE_REQUEST_CREATED',
       entityType: 'BOOKING',
       entityId: created.requestId,
-      details: `${department} request at ${location} (${roomOrApartment}) for ${guestName}: ${itemsSummary} [NGN ${amountNGN}, ${
+      details: `[tenant:${tenantId}] ${department} request at ${location} (${roomOrApartment}) for ${guestName}: ${itemsSummary} [NGN ${amountNGN}, ${
         paymentMode === 'PAID_UPFRONT'
           ? 'PAID_UPFRONT - Not added to bill'
           : 'BILL_TO_ROOM - Added to guest bill'
@@ -392,6 +415,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         message: `${department} request submitted and sent to Kitchen & Frontdesk.`,
+        tenantId,
         persistedToDatabase,
         notifiedDepartments: ['Kitchen', 'Frontdesk'],
         billedToGuestBill,
@@ -409,24 +433,31 @@ export async function POST(request: NextRequest) {
 
 export async function PATCH(request: NextRequest) {
   try {
+    const token = request.cookies.get(ADMIN_SESSION_COOKIE)?.value;
+    const session = await verifyAdminSessionToken(token);
+    if (!session) {
+      return NextResponse.json(
+        { error: 'Unauthorized: valid staff session required.' },
+        { status: 401 }
+      );
+    }
+
     const body = (await request.json()) as {
       requestId?: string;
       status?: 'RECEIVED' | 'PREPARING' | 'DELIVERED';
-      actorEmail?: string;
-      actorRole?: StaffRole;
     };
 
-    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
-    const actorRole = body.actorRole;
+    const actorEmail = session.email;
+    const verifiedRole = session.role as StaffRole;
 
-    if (!hasPermission(actorRole, 'MANAGE_SERVICE_REQUESTS') || !actorRole) {
+    if (!hasPermission(verifiedRole, 'MANAGE_SERVICE_REQUESTS')) {
       recordAuditLog({
         actorEmail,
-        actorRole: actorRole ?? 'SYSTEM',
+        actorRole: verifiedRole,
         action: 'RBAC_DENIED_SERVICE_DISPATCH',
         entityType: 'BOOKING',
         entityId: body.requestId?.trim() || 'SRV-TICKET',
-        details: `Blocked service status update by role ${actorRole ?? 'NONE'}.`,
+        details: `Blocked service status update by role ${verifiedRole}.`,
       });
       return NextResponse.json(
         {
@@ -437,7 +468,9 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    const verifiedRole: StaffRole = actorRole;
+    const ctx = await resolveTenantContext(request);
+    const tenantId = ctx?.tenant.id ?? 'ten_abmato';
+
     const requestId = body.requestId?.trim() ?? '';
     const status = body.status;
 
@@ -453,15 +486,15 @@ export async function PATCH(request: NextRequest) {
     }
 
     const persistedToDatabase = await tryUpdateServiceStatusInMySql(
+      tenantId,
       requestId,
       status
     );
-    const idx = serviceRequestsStore.findIndex(
-      (r) => r.requestId === requestId
-    );
+    const store = getTenantServiceRequestsStore(tenantId);
+    const idx = store.findIndex((r) => r.requestId === requestId);
     if (idx >= 0) {
-      serviceRequestsStore[idx] = {
-        ...serviceRequestsStore[idx],
+      store[idx] = {
+        ...store[idx],
         status,
       };
     } else if (!persistedToDatabase) {
@@ -473,8 +506,8 @@ export async function PATCH(request: NextRequest) {
 
     const currentItem =
       idx >= 0
-        ? serviceRequestsStore[idx]
-        : (await tryLoadServiceRequestsFromMySql())?.find(
+        ? store[idx]
+        : (await tryLoadServiceRequestsFromMySql(tenantId))?.find(
             (r) => r.requestId === requestId
           );
 
@@ -484,13 +517,14 @@ export async function PATCH(request: NextRequest) {
       action: 'SERVICE_STATUS_UPDATED',
       entityType: 'BOOKING',
       entityId: requestId,
-      details: `Updated ${currentItem?.department ?? 'SERVICE'} ticket ${requestId} (${
+      details: `[tenant:${tenantId}] Updated ${currentItem?.department ?? 'SERVICE'} ticket ${requestId} (${
         currentItem?.location ?? 'ALL'
       }) to ${status}.`,
     });
 
     return NextResponse.json(
       {
+        tenantId,
         persistedToDatabase,
         request: currentItem ?? { requestId, status },
       },

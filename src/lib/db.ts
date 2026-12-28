@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import mysql, { type Pool, type PoolConnection } from 'mysql2/promise';
 
 export interface DbConfig {
@@ -74,12 +75,18 @@ export function getMySqlPool(): Pool | null {
     return null;
   }
 
+  const passwordDigest = crypto
+    .createHash('sha256')
+    .update(config.password, 'utf8')
+    .digest('hex');
+
   const poolKey = JSON.stringify({
     host: config.host ?? null,
     port: config.port ?? null,
     socketPath: config.socketPath ?? null,
     database: config.database,
     user: config.user,
+    passwordDigest,
     useSsl: Boolean(config.ssl),
     enableCleartextPlugin: Boolean(config.enableCleartextPlugin),
   });
@@ -110,7 +117,11 @@ export function getMySqlPool(): Pool | null {
     keepAliveInitialDelay: 10000,
   });
 
-  const rawPool = (pool as unknown as { pool?: { on?: (event: string, fn: (err: unknown) => void) => void } }).pool;
+  const rawPool = (
+    pool as unknown as {
+      pool?: { on?: (event: string, fn: (err: unknown) => void) => void };
+    }
+  ).pool;
   rawPool?.on?.('error', (err) => {
     console.error('[db] MySQL pool error:', err);
   });
@@ -138,8 +149,9 @@ export async function createMySqlConnection(): Promise<PoolConnection | null> {
   }) as PoolConnection['end'];
 
   // Preserve direct close capability if ever needed for diagnostics.
-  (conn as PoolConnection & { destroyConnection?: typeof originalEnd }).destroyConnection =
-    originalEnd;
+  (
+    conn as PoolConnection & { destroyConnection?: typeof originalEnd }
+  ).destroyConnection = originalEnd;
 
   return conn;
 }

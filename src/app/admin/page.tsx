@@ -3,6 +3,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import Navbar from '@/components/Navbar';
+import DuplicateAccountDialog, {
+  type DuplicateAccountInfo,
+} from '@/components/admin/DuplicateAccountDialog';
 import {
   STAFF_SESSION_EVENT,
   STAFF_SESSION_STORAGE_KEY,
@@ -52,7 +55,8 @@ type AdminPageId =
   | 'purchase'
   | 'staff'
   | 'messages'
-  | 'permissions';
+  | 'permissions'
+  | 'tenants';
 
 type PurchaseSubTabId =
   | 'supplier'
@@ -67,6 +71,42 @@ type ReservationLifecycleStatus = BookingStatus;
 type PaymentLogSource = 'INITIAL_BOOKING' | 'WALK_IN' | 'VERIFY_CALLBACK' | 'WEBHOOK';
 type PaymentLogStatus = 'SUCCESS' | 'FAILED' | 'PENDING';
 type HousekeepingStatus = 'CLEAN' | 'DIRTY' | 'INSPECTING' | 'OUT_OF_SERVICE';
+
+export type SubscriptionPlan = 'STARTER' | 'GROWTH' | 'ENTERPRISE';
+export type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'SUSPENDED';
+
+export interface SubscriptionFeatureFlags {
+  otaSync: boolean;
+  menuChart: boolean;
+  purchaseLedger: boolean;
+  auditExport: boolean;
+}
+
+export interface TenantSubscriptionRecord {
+  tenantId: string;
+  propertyName: string;
+  slug: string;
+  customDomain?: string;
+  contactEmail: string;
+  plan: SubscriptionPlan;
+  status: SubscriptionStatus;
+  primaryCurrency: CurrencyCode;
+  branches: string[];
+  maxRooms: number;
+  maxStaff: number;
+  maxBranches: number;
+  features: SubscriptionFeatureFlags;
+  billingCycleEnd: string;
+  createdAt: string;
+}
+
+interface TenantBranchOption {
+  id: string;
+  code: string;
+  name: string;
+  cityLabel: string;
+  isActive: boolean;
+}
 
 interface PaymentLogEntry {
   id: string;
@@ -224,9 +264,18 @@ interface PopupSize {
   height: number;
 }
 
+const DEFAULT_TENANT_ID = 'ten_abmato';
+const PLAN_LIMITS: Record<
+  SubscriptionPlan,
+  { maxRooms: number; maxStaff: number; maxBranches: number; monthlyPriceNGN: number }
+> = {
+  STARTER: { maxRooms: 15, maxStaff: 10, maxBranches: 1, monthlyPriceNGN: 45000 },
+  GROWTH: { maxRooms: 60, maxStaff: 35, maxBranches: 3, monthlyPriceNGN: 120000 },
+  ENTERPRISE: { maxRooms: 500, maxStaff: 250, maxBranches: 25, monthlyPriceNGN: 320000 },
+};
+
 const GATEWAY_FILTERS: Array<'All' | PaymentGateway> = ['All', 'Flutterwave'];
-const LOCATION_FILTERS: Array<'All' | LocationName> = ['All', 'Abuja', 'Lagos', 'Ogbomoso'];
-const BRANCH_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
+const DEFAULT_BRANCH_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
 
 const ADMIN_PAGE_DEFINITIONS: Array<{
   id: AdminPageId;
@@ -338,6 +387,13 @@ const ADMIN_PAGE_DEFINITIONS: Array<{
     permission: 'TAB_PERMISSIONS',
     superAdminOnly: true,
   },
+  {
+    id: 'tenants',
+    title: 'Property Subscriptions & SaaS',
+    subtitle: 'Register new hotels/vacation homes, manage plan limits, toggle status, and scope tenant logins.',
+    permission: 'TAB_TENANTS',
+    superAdminOnly: true,
+  },
 ];
 
 const UNIQUE_SIDEBAR_PERMISSION_PAGES = Array.from(
@@ -404,6 +460,7 @@ const STAFF_ROLES: StaffRole[] = [
 
 const PERMISSION_MATRIX_STORAGE_KEY = 'abmato_role_permissions_matrix';
 const SCHEDULED_RATES_STORAGE_KEY = 'abmato_scheduled_room_rates_v1';
+const TENANT_CONTEXT_OVERRIDE_KEY = 'abmato_active_tenant_override';
 const FETCH_TIMEOUT_MS = 12000;
 
 function normalizeToken(value: string): string {
@@ -418,7 +475,11 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetch(url, {
+      credentials: 'include',
+      ...init,
+      signal: controller.signal,
+    });
   } finally {
     window.clearTimeout(timer);
   }
@@ -471,6 +532,13 @@ function formatMinorNGN(minor: number): string {
   return formatMoneyFromNGN(Math.round(minor / 100), 'NGN');
 }
 
+function formatDateShort(isoOrSql: string): string {
+  if (!isoOrSql) return '—';
+  const d = new Date(isoOrSql);
+  if (Number.isNaN(d.getTime())) return isoOrSql.slice(0, 10);
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
 export default function AdminBookingsPage() {
   const sequenceRef = useRef<number>(1);
   const nextSeq = () => {
@@ -483,6 +551,12 @@ export default function AdminBookingsPage() {
 
   const [currency, setCurrency] = useState<CurrencyCode>('NGN');
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [tenantBranches, setTenantBranches] = useState<TenantBranchOption[]>([]);
+  const [activeTenantOverride, setActiveTenantOverride] = useState<string>(() => {
+    if (typeof window === 'undefined') return DEFAULT_TENANT_ID;
+    return window.sessionStorage.getItem(TENANT_CONTEXT_OVERRIDE_KEY) || DEFAULT_TENANT_ID;
+  });
+
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
   const [paymentLogs, setPaymentLogs] = useState<PaymentLogEntry[]>([]);
   const [paymentSourceFilter, setPaymentSourceFilter] = useState<'All' | PaymentLogSource>('All');
@@ -496,6 +570,7 @@ export default function AdminBookingsPage() {
 
   const folioDialogRef = useRef<HTMLDivElement | null>(null);
   const roomFormRef = useRef<HTMLFormElement | null>(null);
+  const newStaffEmailInputRef = useRef<HTMLInputElement | null>(null);
   const [folioOffset, setFolioOffset] = useState<PopupDragOffset>({ x: 0, y: 0 });
   const [folioSize, setFolioSize] = useState<PopupSize | null>(null);
   const [isFolioDragging, setIsFolioDragging] = useState<boolean>(false);
@@ -531,6 +606,7 @@ export default function AdminBookingsPage() {
   const [channelSyncNotice, setChannelSyncNotice] = useState<string | null>(null);
 
   const [workerSecretInput, setWorkerSecretInput] = useState<string>('');
+  const workerSecretRef = useRef<string>('');
   const [ledgerSummary, setLedgerSummary] = useState<LedgerSummaryPayload | null>(null);
   const [workerNotice, setWorkerNotice] = useState<string | null>(null);
   const [refundBookingRef, setRefundBookingRef] = useState<string>('');
@@ -558,6 +634,7 @@ export default function AdminBookingsPage() {
 
   const [sessionChecked, setSessionChecked] = useState<boolean>(false);
   const [activeStaff, setActiveStaff] = useState<StaffUser | null>(null);
+  const [loginTenantId, setLoginTenantId] = useState<string>(DEFAULT_TENANT_ID);
   const [loginEmail, setLoginEmail] = useState<string>('');
   const [loginPassword, setLoginPassword] = useState<string>('');
   const [loginSubmitting, setLoginSubmitting] = useState<boolean>(false);
@@ -577,6 +654,8 @@ export default function AdminBookingsPage() {
   const [newStaffPassword, setNewStaffPassword] = useState<string>('');
   const [newStaffRole, setNewStaffRole] = useState<StaffRole>('RECEPTIONIST');
   const [newStaffLocation, setNewStaffLocation] = useState<LocationName | 'ALL'>('Abuja');
+  const [duplicateAccountDialog, setDuplicateAccountDialog] =
+    useState<DuplicateAccountInfo | null>(null);
 
   const [editingStaff, setEditingStaff] = useState<StaffUser | null>(null);
   const [editStaffName, setEditStaffName] = useState<string>('');
@@ -594,6 +673,39 @@ export default function AdminBookingsPage() {
   const [passwordBusy, setPasswordBusy] = useState<boolean>(false);
   const [deletingStaffId, setDeletingStaffId] = useState<string | null>(null);
 
+  // SaaS Property Subscriptions State
+  const [subscriptions, setSubscriptions] = useState<TenantSubscriptionRecord[]>([]);
+  const [subLoading, setSubLoading] = useState<boolean>(false);
+  const [subSubmitting, setSubSubmitting] = useState<boolean>(false);
+  const [subBusyId, setSubBusyId] = useState<string | null>(null);
+  const [subNotice, setSubNotice] = useState<string | null>(null);
+  const [subError, setSubError] = useState<string | null>(null);
+  const [subSearch, setSubSearch] = useState<string>('');
+  const [subPlanFilter, setSubPlanFilter] = useState<'ALL' | SubscriptionPlan>('ALL');
+  const [subStatusFilter, setSubStatusFilter] = useState<'ALL' | SubscriptionStatus>('ALL');
+  const [subPropertyName, setSubPropertyName] = useState<string>('');
+  const [subTenantId, setSubTenantId] = useState<string>('');
+  const [subCustomDomain, setSubCustomDomain] = useState<string>('');
+  const [subContactEmail, setSubContactEmail] = useState<string>('');
+  const [subPlan, setSubPlan] = useState<SubscriptionPlan>('GROWTH');
+  const [subStatus, setSubStatus] = useState<SubscriptionStatus>('ACTIVE');
+  const [subCurrency, setSubCurrency] = useState<CurrencyCode>('NGN');
+  const [subBranchesText, setSubBranchesText] = useState<string>('Main Wing, Annex');
+  const [subBillingDays, setSubBillingDays] = useState<string>('30');
+  const [subMaxRooms, setSubMaxRooms] = useState<string>(String(PLAN_LIMITS.GROWTH.maxRooms));
+  const [subMaxStaff, setSubMaxStaff] = useState<string>(String(PLAN_LIMITS.GROWTH.maxStaff));
+  const [subMaxBranches, setSubMaxBranches] = useState<string>(String(PLAN_LIMITS.GROWTH.maxBranches));
+  const [subFeatures, setSubFeatures] = useState<SubscriptionFeatureFlags>({
+    otaSync: true,
+    menuChart: true,
+    purchaseLedger: true,
+    auditExport: true,
+  });
+  const [subOwnerName, setSubOwnerName] = useState<string>('');
+  const [subOwnerEmail, setSubOwnerEmail] = useState<string>('');
+  const [subOwnerPassword, setSubOwnerPassword] = useState<string>('');
+  const [selectedSubInvite, setSelectedSubInvite] = useState<TenantSubscriptionRecord | null>(null);
+
   const [myProfileOpen, setMyProfileOpen] = useState<boolean>(false);
   const [myProfileTab, setMyProfileTab] = useState<'PROFILE' | 'PASSWORD'>('PROFILE');
   const [myProfileName, setMyProfileName] = useState<string>('');
@@ -607,7 +719,7 @@ export default function AdminBookingsPage() {
   const [internalMessages, setInternalMessages] = useState<FloatingInternalMessage[]>([]);
   const [chatUserFilter] = useState<string>('all');
   const [msgRecipient, setMsgRecipient] = useState<string>('ALL_STAFF');
-  const [msgLocation, setMsgLocation] = useState<LocationName | 'ALL'>('ALL');
+  const [msgLocation] = useState<LocationName | 'ALL'>('ALL');
   const [msgSubject, setMsgSubject] = useState<string>('Operations Update');
   const [msgBody, setMsgBody] = useState<string>('');
   const [msgStatus, setMsgStatus] = useState<string | null>(null);
@@ -669,8 +781,53 @@ export default function AdminBookingsPage() {
 
   const [activePage, setActivePage] = useState<AdminPageId>('rooms');
   const loadedTabsRef = useRef<Set<AdminPageId>>(new Set());
+  const sessionExpiredHandledRef = useRef<boolean>(false);
 
   const isSuperAdmin = activeStaff?.role === 'SUPER_ADMIN';
+
+  const tenantHeaders = useCallback(
+    (extra: Record<string, string> = {}): Record<string, string> => {
+      const headers: Record<string, string> = { ...extra };
+      if (activeTenantOverride && activeTenantOverride !== DEFAULT_TENANT_ID) {
+        headers['x-tenant-id'] = activeTenantOverride;
+      }
+      return headers;
+    },
+    [activeTenantOverride]
+  );
+
+  const handleUnauthorized = useCallback(
+    (message = 'Your staff session expired. Please sign in again.') => {
+      if (sessionExpiredHandledRef.current) return;
+      sessionExpiredHandledRef.current = true;
+      loadedTabsRef.current.clear();
+      setActiveStaff(null);
+      setSelectedBooking(null);
+      setLedgerConfirmationBooking(null);
+      setMyProfileOpen(false);
+      setDuplicateAccountDialog(null);
+      setStaffError(null);
+      setLoginMessage(message);
+      clearStaffSession();
+    },
+    [clearStaffSession]
+  );
+
+  const branchLocations = useMemo<LocationName[]>(() => {
+    if (tenantBranches.length > 0) {
+      return tenantBranches.map((b) => b.name as LocationName);
+    }
+    return DEFAULT_BRANCH_LOCATIONS;
+  }, [tenantBranches]);
+
+  const locationFilters = useMemo<Array<'All' | LocationName>>(
+    () => ['All', ...branchLocations],
+    [branchLocations]
+  );
+
+  useEffect(() => {
+    workerSecretRef.current = workerSecretInput;
+  }, [workerSecretInput]);
 
   const hasNamedPermission = useCallback(
     (permissionName: string): boolean => {
@@ -745,15 +902,11 @@ export default function AdminBookingsPage() {
 
   const assignedBranch: LocationName | null = useMemo(() => {
     if (!activeStaff || hasAllLocationAccess) return null;
-    if (
-      activeStaff.location === 'Abuja' ||
-      activeStaff.location === 'Lagos' ||
-      activeStaff.location === 'Ogbomoso'
-    ) {
-      return activeStaff.location;
+    if (branchLocations.includes(activeStaff.location as LocationName)) {
+      return activeStaff.location as LocationName;
     }
-    return 'Abuja';
-  }, [activeStaff, hasAllLocationAccess]);
+    return branchLocations[0] ?? 'Abuja';
+  }, [activeStaff, hasAllLocationAccess, branchLocations]);
 
   const effectiveLocationFilter: 'All' | LocationName = useMemo(
     () => (!hasAllLocationAccess && assignedBranch ? assignedBranch : locationFilter),
@@ -761,77 +914,135 @@ export default function AdminBookingsPage() {
   );
 
   const allowedBranchLocations: LocationName[] = useMemo(
-    () => (!hasAllLocationAccess && assignedBranch ? [assignedBranch] : BRANCH_LOCATIONS),
-    [hasAllLocationAccess, assignedBranch]
+    () => (!hasAllLocationAccess && assignedBranch ? [assignedBranch] : branchLocations),
+    [hasAllLocationAccess, assignedBranch, branchLocations]
   );
 
+  const activeSubscriptionPlan = useMemo(() => {
+    return (
+      subscriptions.find((s) => s.tenantId === activeTenantOverride) ??
+      subscriptions.find((s) => s.tenantId === DEFAULT_TENANT_ID) ??
+      null
+    );
+  }, [subscriptions, activeTenantOverride]);
+
+  const roomQuotaReached = useMemo(() => {
+    if (!activeSubscriptionPlan) return false;
+    return units.length >= activeSubscriptionPlan.maxRooms;
+  }, [activeSubscriptionPlan, units.length]);
+
+  const staffQuotaReached = useMemo(() => {
+    if (!activeSubscriptionPlan) return false;
+    return staffUsers.length >= activeSubscriptionPlan.maxStaff;
+  }, [activeSubscriptionPlan, staffUsers.length]);
+
   useEffect(() => {
-    const applySession = () => {
+    let active = true;
+    const loadBranches = async () => {
       try {
-        const saved = window.sessionStorage.getItem(STAFF_SESSION_STORAGE_KEY);
-        if (saved) {
-          const parsed = JSON.parse(saved) as StaffUser;
-          if (parsed?.email && parsed?.role && parsed?.isActive !== false) {
-            setActiveStaff(parsed);
+        const res = await fetchWithTimeout('/api/branches', {
+          cache: 'no-store',
+          headers: tenantHeaders(),
+        });
+        if (!res.ok || !active) return;
+        const data = await res.json();
+        if (Array.isArray(data.branches) && data.branches.length > 0) {
+          setTenantBranches(data.branches as TenantBranchOption[]);
+        }
+      } catch {
+        // Fallback to default branches
+      }
+    };
+    void loadBranches();
+    return () => {
+      active = false;
+    };
+  }, [tenantHeaders]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const hydrateSession = async () => {
+      try {
+        const res = await fetchWithTimeout('/api/auth/session', { cache: 'no-store' });
+        if (cancelled) return;
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data?.authenticated && data?.user) {
+            sessionExpiredHandledRef.current = false;
+            const user = data.user as StaffUser;
+            setActiveStaff(user);
+            setActiveStaffSession(user);
             setSessionChecked(true);
             return;
           }
         }
+      } catch {
+        // Fall through to cleared state on session check failure
+      }
+      if (!cancelled) {
         setActiveStaff(null);
         setSelectedBooking(null);
         setLedgerConfirmationBooking(null);
-      } catch {
-        setActiveStaff(null);
-      } finally {
+        clearStaffSession();
         setSessionChecked(true);
       }
     };
-    applySession();
-    window.addEventListener(STAFF_SESSION_EVENT, applySession);
-    window.addEventListener('storage', applySession);
-    return () => {
-      window.removeEventListener(STAFF_SESSION_EVENT, applySession);
-      window.removeEventListener('storage', applySession);
-    };
-  }, []);
 
-  const loadBookings = useCallback(async () => {
-    setErrorMsg(null);
+    void hydrateSession();
+
+    const onEvent = () => {
+      try {
+        const saved = window.sessionStorage.getItem(STAFF_SESSION_STORAGE_KEY);
+        if (!saved) {
+          setActiveStaff(null);
+          setSelectedBooking(null);
+          setLedgerConfirmationBooking(null);
+        }
+      } catch {
+        setActiveStaff(null);
+      }
+    };
+    window.addEventListener(STAFF_SESSION_EVENT, onEvent);
+    window.addEventListener('storage', onEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(STAFF_SESSION_EVENT, onEvent);
+      window.removeEventListener('storage', onEvent);
+    };
+  }, [setActiveStaffSession, clearStaffSession]);
+
+  const loadSubscriptions = useCallback(async () => {
+    if (!isSuperAdmin) return;
+    setSubLoading(true);
+    setSubError(null);
     try {
-      const res = await fetchWithTimeout('/api/bookings', { cache: 'no-store' });
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMsg(data.error || 'Failed to load reservations.');
-        setIsLoading(false);
+      const res = await fetchWithTimeout('/api/tenants/subscriptions', { cache: 'no-store' });
+      if (res.status === 401) {
+        handleUnauthorized();
         return;
       }
-      const list: BookingRecord[] = Array.isArray(data.bookings) ? data.bookings : [];
-      setBookings(list);
-      if (list.length > 0) {
-        setLedgerConfirmationBooking((prev) => prev ?? list[0]);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSubError(data.error || `Could not load subscriptions (${res.status}).`);
+        return;
       }
-      setIsLoading(false);
-    } catch {
-      setErrorMsg('Unable to reach /api/bookings.');
-      setIsLoading(false);
-    }
-  }, []);
-
-  const loadPaymentLogs = useCallback(async () => {
-    try {
-      const res = await fetchWithTimeout('/api/payments/log', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.logs)) setPaymentLogs(data.logs as PaymentLogEntry[]);
+      if (Array.isArray(data.subscriptions)) {
+        setSubscriptions(data.subscriptions as TenantSubscriptionRecord[]);
       }
     } catch {
-      // Ignore
+      setSubError('Network error while loading property subscriptions.');
+    } finally {
+      setSubLoading(false);
     }
-  }, []);
+  }, [isSuperAdmin, handleUnauthorized]);
 
   const loadUnits = useCallback(async () => {
     try {
-      const res = await fetchWithTimeout('/api/properties', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/properties', {
+        cache: 'no-store',
+        headers: tenantHeaders(),
+      });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.units) && data.units.length > 0) {
@@ -841,25 +1052,14 @@ export default function AdminBookingsPage() {
     } catch {
       // Ignore
     }
-  }, []);
-
-  const loadServiceRequests = useCallback(async () => {
-    try {
-      const res = await fetchWithTimeout('/api/service-requests', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.requests)) {
-          setServiceRequests(data.requests as HospitalityServiceRequest[]);
-        }
-      }
-    } catch {
-      // Ignore
-    }
-  }, []);
+  }, [tenantHeaders]);
 
   const loadMenuChart = useCallback(async () => {
     try {
-      const res = await fetchWithTimeout('/api/menu-chart?includeUnavailable=true', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/menu-chart?includeUnavailable=true', {
+        cache: 'no-store',
+        headers: tenantHeaders(),
+      });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.items)) setMenuChartItems(data.items as MenuChartItem[]);
@@ -867,11 +1067,18 @@ export default function AdminBookingsPage() {
     } catch {
       // Ignore
     }
-  }, []);
+  }, [tenantHeaders]);
 
   const loadInternalMessages = useCallback(async () => {
     try {
-      const res = await fetchWithTimeout('/api/messages', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/messages', {
+        cache: 'no-store',
+        headers: tenantHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.messages)) {
@@ -881,13 +1088,21 @@ export default function AdminBookingsPage() {
     } catch {
       // Ignore
     }
-  }, []);
+  }, [handleUnauthorized, tenantHeaders]);
 
   const loadStaffUsers = useCallback(async () => {
     try {
-      const res = await fetchWithTimeout('/api/staff', { cache: 'no-store' });
+      const res = await fetchWithTimeout('/api/staff', {
+        cache: 'no-store',
+        headers: tenantHeaders(),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return false;
+      }
       const data = await res.json().catch(() => ({}));
       if (res.ok && Array.isArray(data.users)) {
+        setStaffError(null);
         setStaffUsers(data.users as StaffUser[]);
         return true;
       }
@@ -899,59 +1114,19 @@ export default function AdminBookingsPage() {
       setStaffError('Timed out reloading staff list.');
       return false;
     }
-  }, []);
-
-  const loadInventory = useCallback(async () => {
-    try {
-      const res = await fetchWithTimeout('/api/inventory', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.items)) setInventoryItems(data.items as InventoryRowWithPrice[]);
-      }
-    } catch {
-      // Ignore
-    }
-  }, []);
-
-  const loadAuditLogs = useCallback(async () => {
-    try {
-      const res = await fetchWithTimeout('/api/audit-logs', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.logs)) setAuditLogs(data.logs);
-      }
-    } catch {
-      // Ignore
-    }
-  }, []);
-
-  const loadPurchaseData = useCallback(async () => {
-    try {
-      const res = await fetchWithTimeout('/api/purchase', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (Array.isArray(data.itemList)) setStockItemList(data.itemList as StockItemCatalogEntry[]);
-      if (Array.isArray(data.suppliers)) setSuppliers(data.suppliers as SupplierRecord[]);
-      if (Array.isArray(data.purchaseOrders)) setPurchaseOrders(data.purchaseOrders as PurchaseOrderRecord[]);
-      if (Array.isArray(data.invoices)) setPurchaseInvoices(data.invoices as PurchaseInvoiceRecord[]);
-      if (Array.isArray(data.payments)) setSupplierPayments(data.payments as SupplierPaymentRecord[]);
-      if (Array.isArray(data.returns)) setPurchaseReturns(data.returns as PurchaseReturnRecord[]);
-      if (Array.isArray(data.creditNotes)) setCreditNotes(data.creditNotes as SupplierCreditNoteRecord[]);
-    } catch {
-      // Ignore
-    }
-  }, []);
+  }, [handleUnauthorized, tenantHeaders]);
 
   const loadLedgerSummary = useCallback(async () => {
     try {
-      const headers: Record<string, string> = {};
-      if (workerSecretInput.trim()) headers['x-worker-secret'] = workerSecretInput.trim();
+      const headers = tenantHeaders();
+      const secret = workerSecretRef.current.trim();
+      if (secret) headers['x-worker-secret'] = secret;
       const res = await fetchWithTimeout('/api/pms/ledger-summary?limit=25', { cache: 'no-store', headers });
       if (res.ok) setLedgerSummary((await res.json()) as LedgerSummaryPayload);
     } catch {
       // Ignore
     }
-  }, [workerSecretInput]);
+  }, [tenantHeaders]);
 
   const sidebarPages = useMemo(() => {
     const badgeMap: Partial<Record<AdminPageId, string>> = {
@@ -972,6 +1147,7 @@ export default function AdminBookingsPage() {
       staff: `${staffUsers.length}`,
       messages: `${internalMessages.length}`,
       permissions: 'RBAC',
+      tenants: `${subscriptions.length || 1}`,
     };
     return ADMIN_PAGE_DEFINITIONS.filter((p) => isPagePermitted(p.id)).map((p) => ({
       ...p,
@@ -991,6 +1167,7 @@ export default function AdminBookingsPage() {
     purchaseOrders.length,
     staffUsers.length,
     internalMessages.length,
+    subscriptions.length,
   ]);
 
   const effectivePage: AdminPageId = useMemo(
@@ -998,82 +1175,248 @@ export default function AdminBookingsPage() {
     [activePage, isPagePermitted, sidebarPages]
   );
 
-  const loadTabData = useCallback(
-    (tab: AdminPageId, force = false) => {
-      if (!force && loadedTabsRef.current.has(tab)) return;
-      loadedTabsRef.current.add(tab);
+  const runTabFetch = useCallback(
+    async (tab: AdminPageId, isCancelled?: () => boolean) => {
       switch (tab) {
-        case 'staff':
-          void loadStaffUsers();
+        case 'tenants': {
+          await loadSubscriptions();
           break;
-        case 'bookings':
-          void loadBookings();
+        }
+        case 'staff': {
+          const res = await fetchWithTimeout('/api/staff', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          if (res.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.()) return;
+          if (res.ok && Array.isArray(data.users)) {
+            setStaffError(null);
+            setStaffUsers(data.users as StaffUser[]);
+          } else if (!res.ok) {
+            setStaffError(data.error || `Could not reload staff list (${res.status}).`);
+          }
           break;
-        case 'payment-log':
-          void loadPaymentLogs();
+        }
+        case 'bookings': {
+          const res = await fetchWithTimeout('/api/bookings', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          if (res.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.()) return;
+          if (!res.ok) {
+            setErrorMsg(data.error || 'Failed to load reservations.');
+            setIsLoading(false);
+            return;
+          }
+          const list: BookingRecord[] = Array.isArray(data.bookings) ? data.bookings : [];
+          setBookings(list);
+          if (list.length > 0) setLedgerConfirmationBooking((prev) => prev ?? list[0]);
+          setErrorMsg(null);
+          setIsLoading(false);
           break;
+        }
+        case 'payment-log': {
+          const res = await fetchWithTimeout('/api/payments/log', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          if (res.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.()) return;
+          if (res.ok && Array.isArray(data.logs)) setPaymentLogs(data.logs as PaymentLogEntry[]);
+          break;
+        }
         case 'rooms':
-        case 'housekeeping':
-          void loadUnits();
+        case 'housekeeping': {
+          const res = await fetchWithTimeout('/api/properties', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.()) return;
+          if (res.ok && Array.isArray(data.units) && data.units.length > 0) {
+            setUnits(data.units as PropertyUnit[]);
+          }
           break;
-        case 'service':
-          void loadServiceRequests();
+        }
+        case 'service': {
+          const res = await fetchWithTimeout('/api/service-requests', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.()) return;
+          if (res.ok && Array.isArray(data.requests)) {
+            setServiceRequests(data.requests as HospitalityServiceRequest[]);
+          }
           break;
-        case 'menu-chart':
-          void loadMenuChart();
+        }
+        case 'menu-chart': {
+          const res = await fetchWithTimeout('/api/menu-chart?includeUnavailable=true', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.()) return;
+          if (res.ok && Array.isArray(data.items)) setMenuChartItems(data.items as MenuChartItem[]);
           break;
-        case 'inventory':
-          void loadInventory();
+        }
+        case 'inventory': {
+          const res = await fetchWithTimeout('/api/inventory', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          if (res.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.()) return;
+          if (res.ok && Array.isArray(data.items)) setInventoryItems(data.items as InventoryRowWithPrice[]);
           break;
-        case 'purchase':
-          void loadPurchaseData();
+        }
+        case 'purchase': {
+          const res = await fetchWithTimeout('/api/purchase', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          if (res.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.() || !res.ok) return;
+          if (Array.isArray(data.itemList)) setStockItemList(data.itemList as StockItemCatalogEntry[]);
+          if (Array.isArray(data.suppliers)) setSuppliers(data.suppliers as SupplierRecord[]);
+          if (Array.isArray(data.purchaseOrders)) setPurchaseOrders(data.purchaseOrders as PurchaseOrderRecord[]);
+          if (Array.isArray(data.purchaseInvoices)) {
+            setPurchaseInvoices(data.purchaseInvoices as PurchaseInvoiceRecord[]);
+          } else if (Array.isArray(data.invoices)) {
+            setPurchaseInvoices(data.invoices as PurchaseInvoiceRecord[]);
+          }
+          if (Array.isArray(data.supplierPayments)) {
+            setSupplierPayments(data.supplierPayments as SupplierPaymentRecord[]);
+          } else if (Array.isArray(data.payments)) {
+            setSupplierPayments(data.payments as SupplierPaymentRecord[]);
+          }
+          if (Array.isArray(data.purchaseReturns)) {
+            setPurchaseReturns(data.purchaseReturns as PurchaseReturnRecord[]);
+          } else if (Array.isArray(data.returns)) {
+            setPurchaseReturns(data.returns as PurchaseReturnRecord[]);
+          }
+          if (Array.isArray(data.creditNotes)) setCreditNotes(data.creditNotes as SupplierCreditNoteRecord[]);
           break;
+        }
         case 'audit':
-        case 'outbox':
-          void loadAuditLogs();
+        case 'outbox': {
+          const res = await fetchWithTimeout('/api/audit-logs', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          if (res.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.()) return;
+          if (res.ok && Array.isArray(data.logs)) setAuditLogs(data.logs);
           break;
-        case 'finance':
-          void loadLedgerSummary();
+        }
+        case 'finance': {
+          const headers = tenantHeaders();
+          const secret = workerSecretRef.current.trim();
+          if (secret) headers['x-worker-secret'] = secret;
+          const res = await fetchWithTimeout('/api/pms/ledger-summary?limit=25', { cache: 'no-store', headers });
+          const data = (await res.json().catch(() => null)) as LedgerSummaryPayload | null;
+          if (isCancelled?.()) return;
+          if (res.ok && data) setLedgerSummary(data);
           break;
-        case 'messages':
-          void loadInternalMessages();
+        }
+        case 'messages': {
+          const res = await fetchWithTimeout('/api/messages', {
+            cache: 'no-store',
+            headers: tenantHeaders(),
+          });
+          if (res.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (isCancelled?.()) return;
+          if (res.ok && Array.isArray(data.messages)) {
+            setInternalMessages(data.messages as FloatingInternalMessage[]);
+          }
           break;
+        }
         default:
           break;
       }
     },
-    [
-      loadStaffUsers,
-      loadBookings,
-      loadPaymentLogs,
-      loadUnits,
-      loadServiceRequests,
-      loadMenuChart,
-      loadInventory,
-      loadPurchaseData,
-      loadAuditLogs,
-      loadLedgerSummary,
-      loadInternalMessages,
-    ]
+    [handleUnauthorized, loadSubscriptions, tenantHeaders]
+  );
+
+  const loadTabData = useCallback(
+    (tab: AdminPageId, force = false) => {
+      if (!force && loadedTabsRef.current.has(tab)) return;
+      loadedTabsRef.current.add(tab);
+      void runTabFetch(tab).catch(() => {
+        // Ignore background fetch errors
+      });
+    },
+    [runTabFetch]
   );
 
   const refreshActiveTabData = useCallback(() => {
     void loadUnits();
     void loadStaffUsers();
+    if (isSuperAdmin) void loadSubscriptions();
     loadTabData(effectivePage, true);
-  }, [loadUnits, loadStaffUsers, loadTabData, effectivePage]);
+  }, [loadUnits, loadStaffUsers, loadSubscriptions, isSuperAdmin, loadTabData, effectivePage]);
 
   useEffect(() => {
     if (!activeStaff) return;
+    let cancelled = false;
     loadedTabsRef.current.clear();
-    void Promise.allSettled([loadUnits(), loadStaffUsers(), loadBookings()]);
-    loadTabData(effectivePage, true);
-  }, [activeStaff, loadUnits, loadStaffUsers, loadBookings, loadTabData, effectivePage]);
+    loadedTabsRef.current.add(effectivePage);
 
-  useEffect(() => {
-    if (!activeStaff) return;
-    loadTabData(effectivePage, false);
-  }, [activeStaff, effectivePage, loadTabData]);
+    const isCancelled = () => cancelled;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const tasks: Array<Promise<void>> = [
+        runTabFetch('rooms', isCancelled),
+        runTabFetch('staff', isCancelled),
+        runTabFetch('bookings', isCancelled),
+      ];
+      if (isSuperAdmin) {
+        tasks.push(runTabFetch('tenants', isCancelled));
+      }
+      if (
+        effectivePage !== 'rooms' &&
+        effectivePage !== 'staff' &&
+        effectivePage !== 'bookings' &&
+        effectivePage !== 'tenants'
+      ) {
+        tasks.push(runTabFetch(effectivePage, isCancelled));
+      }
+      void Promise.allSettled(tasks);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStaff, effectivePage, isSuperAdmin, activeTenantOverride, runTabFetch]);
 
   useEffect(() => {
     if (!isFolioDragging) return;
@@ -1157,7 +1500,7 @@ export default function AdminBookingsPage() {
     try {
       const res = await fetchWithTimeout(
         `/api/bookings?reference=${encodeURIComponent(ref)}`,
-        { cache: 'no-store' }
+        { cache: 'no-store', headers: tenantHeaders() }
       );
       if (res.ok) {
         const data = await res.json();
@@ -1168,25 +1511,40 @@ export default function AdminBookingsPage() {
     } catch {
       // Keep optimistic row selection
     }
-  }, []);
+  }, [tenantHeaders]);
 
   const handleStaffLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginMessage(null);
     setLoginSubmitting(true);
+    const normalizedTenant = loginTenantId.trim() || DEFAULT_TENANT_ID;
     try {
       const res = await fetchWithTimeout('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: loginEmail, password: loginPassword }),
+        headers: {
+          'Content-Type': 'application/json',
+          'x-tenant-id': normalizedTenant,
+        },
+        body: JSON.stringify({
+          email: loginEmail,
+          password: loginPassword,
+          tenantId: normalizedTenant,
+        }),
       });
       const data = await res.json();
       if (!res.ok || !data.user) {
-        setLoginMessage(data.error || 'Invalid staff credentials.');
+        setLoginMessage(data.error || 'Invalid staff credentials or tenant scope.');
         setLoginSubmitting(false);
         return;
       }
+      sessionExpiredHandledRef.current = false;
       const user = data.user as StaffUser;
+      setActiveTenantOverride(normalizedTenant);
+      try {
+        window.sessionStorage.setItem(TENANT_CONTEXT_OVERRIDE_KEY, normalizedTenant);
+      } catch {
+        // Ignore
+      }
       setActiveStaff(user);
       setActiveStaffSession(user);
       setActivePage('rooms');
@@ -1247,11 +1605,244 @@ export default function AdminBookingsPage() {
     } catch {
       // Ignore
     }
+    sessionExpiredHandledRef.current = false;
+    loadedTabsRef.current.clear();
     setActiveStaff(null);
     setSelectedBooking(null);
     setLedgerConfirmationBooking(null);
     setMyProfileOpen(false);
+    setDuplicateAccountDialog(null);
+    setSelectedSubInvite(null);
     clearStaffSession();
+  };
+
+  const handleSwitchTenantContext = (nextTenantId: string) => {
+    const clean = nextTenantId.trim() || DEFAULT_TENANT_ID;
+    setActiveTenantOverride(clean);
+    try {
+      window.sessionStorage.setItem(TENANT_CONTEXT_OVERRIDE_KEY, clean);
+    } catch {
+      // Ignore
+    }
+    loadedTabsRef.current.clear();
+    setStaffNotice(`Switched active workspace tenant scope to ${clean}.`);
+    setSubNotice(`Active tenant scope set to ${clean}.`);
+    void loadUnits();
+    void loadStaffUsers();
+  };
+
+  const handlePlanPresetChange = (nextPlan: SubscriptionPlan) => {
+    setSubPlan(nextPlan);
+    const preset = PLAN_LIMITS[nextPlan];
+    setSubMaxRooms(String(preset.maxRooms));
+    setSubMaxStaff(String(preset.maxStaff));
+    setSubMaxBranches(String(preset.maxBranches));
+  };
+
+  const handleCreateSubscription = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin) return;
+    setSubSubmitting(true);
+    setSubError(null);
+    setSubNotice(null);
+
+    const branches = subBranchesText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const payload: TenantSubscriptionRecord = {
+      tenantId:
+        subTenantId.trim() ||
+        `ten_${subPropertyName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
+      propertyName: subPropertyName.trim(),
+      slug: subPropertyName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+      customDomain: subCustomDomain.trim() || undefined,
+      contactEmail: subContactEmail.trim().toLowerCase(),
+      plan: subPlan,
+      status: subStatus,
+      primaryCurrency: subCurrency,
+      branches: branches.length > 0 ? branches : ['Main Branch'],
+      maxRooms: Math.max(1, Number(subMaxRooms) || PLAN_LIMITS[subPlan].maxRooms),
+      maxStaff: Math.max(1, Number(subMaxStaff) || PLAN_LIMITS[subPlan].maxStaff),
+      maxBranches: Math.max(1, Number(subMaxBranches) || PLAN_LIMITS[subPlan].maxBranches),
+      features: { ...subFeatures },
+      billingCycleEnd: new Date(
+        Date.now() + Math.max(7, Number(subBillingDays) || 30) * 86400000
+      ).toISOString(),
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      const res = await fetchWithTimeout('/api/tenants/subscriptions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          billingDays: Math.max(7, Number(subBillingDays) || 30),
+          ownerFullName: subOwnerName.trim() || undefined,
+          ownerEmail: subOwnerEmail.trim().toLowerCase() || undefined,
+          ownerPassword: subOwnerPassword || undefined,
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSubError(data.error || `Failed to register subscription (${res.status}).`);
+        return;
+      }
+      const saved: TenantSubscriptionRecord = data.subscription ?? payload;
+      setSubscriptions((prev) => [saved, ...prev.filter((s) => s.tenantId !== saved.tenantId)]);
+      setSelectedSubInvite(saved);
+      setSubPropertyName('');
+      setSubTenantId('');
+      setSubCustomDomain('');
+      setSubContactEmail('');
+      setSubOwnerName('');
+      setSubOwnerEmail('');
+      setSubOwnerPassword('');
+      setSubNotice(`Registered ${saved.propertyName} (${saved.tenantId}) on ${saved.plan}.`);
+    } catch {
+      setSubError('Network error while saving subscription.');
+    } finally {
+      setSubSubmitting(false);
+    }
+  };
+
+  const handleToggleSubscriptionStatus = async (sub: TenantSubscriptionRecord) => {
+    if (!isSuperAdmin) return;
+    const nextStatus: SubscriptionStatus =
+      sub.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+    setSubBusyId(sub.tenantId);
+    setSubError(null);
+    setSubNotice(null);
+
+    try {
+      const res = await fetchWithTimeout('/api/tenants/subscriptions', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId: sub.tenantId,
+          status: nextStatus,
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSubError(data.error || `Could not update status (${res.status}).`);
+        return;
+      }
+      const updated: TenantSubscriptionRecord = data.subscription ?? {
+        ...sub,
+        status: nextStatus,
+      };
+      setSubscriptions((prev) =>
+        prev.map((item) => (item.tenantId === sub.tenantId ? updated : item))
+      );
+      setSubNotice(`${sub.propertyName} is now ${nextStatus}.`);
+    } catch {
+      setSubError('Network error while toggling subscription status.');
+    } finally {
+      setSubBusyId(null);
+    }
+  };
+
+  const handleExtendSubscriptionBilling = async (
+    sub: TenantSubscriptionRecord,
+    daysToAdd: number
+  ) => {
+    if (!isSuperAdmin) return;
+    setSubBusyId(sub.tenantId);
+    setSubError(null);
+    setSubNotice(null);
+
+    const baseTime = Date.parse(sub.billingCycleEnd);
+    const anchor = Number.isFinite(baseTime) && baseTime > Date.now() ? baseTime : Date.now();
+    const nextEnd = new Date(anchor + daysToAdd * 86400000).toISOString();
+
+    try {
+      const res = await fetchWithTimeout('/api/tenants/subscriptions', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId: sub.tenantId,
+          status: 'ACTIVE',
+          billingCycleEnd: nextEnd,
+        }),
+      });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSubError(data.error || `Could not extend billing (${res.status}).`);
+        return;
+      }
+      const updated: TenantSubscriptionRecord = data.subscription ?? {
+        ...sub,
+        status: 'ACTIVE',
+        billingCycleEnd: nextEnd,
+      };
+      setSubscriptions((prev) =>
+        prev.map((item) => (item.tenantId === sub.tenantId ? updated : item))
+      );
+      setSubNotice(`Extended ${sub.propertyName} by +${daysToAdd} days.`);
+    } catch {
+      setSubError('Network error while extending billing cycle.');
+    } finally {
+      setSubBusyId(null);
+    }
+  };
+
+  const handleExportSubscriptionsCsv = () => {
+    const header = [
+      'tenantId',
+      'propertyName',
+      'slug',
+      'customDomain',
+      'contactEmail',
+      'plan',
+      'status',
+      'primaryCurrency',
+      'maxRooms',
+      'maxStaff',
+      'maxBranches',
+      'billingCycleEnd',
+    ];
+    const rows = subscriptions.map((s) =>
+      [
+        s.tenantId,
+        s.propertyName,
+        s.slug,
+        s.customDomain ?? '',
+        s.contactEmail,
+        s.plan,
+        s.status,
+        s.primaryCurrency,
+        s.maxRooms,
+        s.maxStaff,
+        s.maxBranches,
+        s.billingCycleEnd,
+      ]
+        .map((v) => `"${String(v).replace(/"/g, '""')}"`)
+        .join(',')
+    );
+    const blob = new Blob([[header.join(','), ...rows].join('\n')], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `abmato-subscriptions-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const openMyProfileModal = () => {
@@ -1279,7 +1870,7 @@ export default function AdminBookingsPage() {
     try {
       const res = await fetchWithTimeout('/api/staff', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: tenantHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           id: activeStaff.id,
           userId: activeStaff.id,
@@ -1290,10 +1881,12 @@ export default function AdminBookingsPage() {
           role: activeStaff.role,
           location: activeStaff.location,
           isActive: activeStaff.isActive !== false,
-          actorEmail: activeStaff.email,
-          actorRole: activeStaff.role,
         }),
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setMyProfileError(data.error || `Could not update profile (${res.status}).`);
@@ -1338,17 +1931,19 @@ export default function AdminBookingsPage() {
     try {
       const res = await fetchWithTimeout('/api/staff', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: tenantHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           id: activeStaff.id,
           userId: activeStaff.id,
           targetEmail: activeStaff.email,
           action: 'CHANGE_PASSWORD',
           password: myNewPassword,
-          actorEmail: activeStaff.email,
-          actorRole: activeStaff.role,
         }),
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setMyProfileError(data.error || `Could not change password (${res.status}).`);
@@ -1364,28 +1959,74 @@ export default function AdminBookingsPage() {
     }
   };
 
+  const openEditStaff = useCallback(
+    (user: StaffUser) => {
+      setEditingStaff(user);
+      setEditStaffName(user.fullName);
+      setEditStaffEmail(user.email);
+      setEditStaffRole(user.role);
+      setEditStaffLocation((user.location as LocationName | 'ALL') || branchLocations[0] || 'Abuja');
+      setEditStaffActive(user.isActive !== false);
+      setStaffError(null);
+      setStaffNotice(null);
+    },
+    [branchLocations]
+  );
+
   const handleCreateStaffUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isSuperAdmin || !activeStaff) return;
     setStaffError(null);
     setStaffNotice(null);
+
+    if (staffQuotaReached && activeSubscriptionPlan) {
+      setStaffError(
+        `Plan limit reached (${staffUsers.length}/${activeSubscriptionPlan.maxStaff} staff on ${activeSubscriptionPlan.plan}). Upgrade the tenant plan under Property Subscriptions & SaaS.`
+      );
+      return;
+    }
+
     setCreatingStaff(true);
+    const trimmedName = newStaffName.trim();
+    const normalizedEmail = newStaffEmail.trim().toLowerCase();
     try {
       const res = await fetchWithTimeout('/api/staff', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: tenantHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          fullName: newStaffName.trim(),
-          email: newStaffEmail.trim().toLowerCase(),
+          fullName: trimmedName,
+          email: normalizedEmail,
           password: newStaffPassword,
           role: newStaffRole,
           location: newStaffLocation,
           isActive: true,
-          actorEmail: activeStaff.email,
-          actorRole: activeStaff.role,
         }),
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json().catch(() => ({}));
+      if (res.status === 409) {
+        const matchedExisting =
+          (data.existingUser as Partial<StaffUser> | undefined) ??
+          staffUsers.find(
+            (u) =>
+              u.email.toLowerCase() === normalizedEmail ||
+              u.fullName.trim().toLowerCase() === trimmedName.toLowerCase()
+          ) ??
+          null;
+        setDuplicateAccountDialog({
+          email: normalizedEmail,
+          fullName: trimmedName,
+          conflictField: data.conflictField === 'fullName' ? 'fullName' : 'email',
+          message:
+            data.error ||
+            `A staff account for ${trimmedName || normalizedEmail} already exists in this tenant.`,
+          existingUser: matchedExisting,
+        });
+        return;
+      }
       if (!res.ok) {
         setStaffError(data.error || `Failed to create staff account (${res.status}).`);
         return;
@@ -1405,17 +2046,6 @@ export default function AdminBookingsPage() {
     }
   };
 
-  const openEditStaff = (user: StaffUser) => {
-    setEditingStaff(user);
-    setEditStaffName(user.fullName);
-    setEditStaffEmail(user.email);
-    setEditStaffRole(user.role);
-    setEditStaffLocation((user.location as LocationName | 'ALL') || 'Abuja');
-    setEditStaffActive(user.isActive !== false);
-    setStaffError(null);
-    setStaffNotice(null);
-  };
-
   const handleUpdateStaffProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isSuperAdmin || !activeStaff || !editingStaff) return;
@@ -1427,7 +2057,7 @@ export default function AdminBookingsPage() {
     try {
       const res = await fetchWithTimeout('/api/staff', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: tenantHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           id: targetId,
           userId: targetId,
@@ -1438,11 +2068,25 @@ export default function AdminBookingsPage() {
           role: editStaffRole,
           location: editStaffLocation,
           isActive: editStaffActive,
-          actorEmail: activeStaff.email,
-          actorRole: activeStaff.role,
         }),
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json().catch(() => ({}));
+      if (res.status === 409) {
+        setDuplicateAccountDialog({
+          email: nextEmail,
+          fullName: editStaffName.trim(),
+          conflictField: 'email',
+          message:
+            data.error ||
+            `Another staff account already uses ${nextEmail} in this tenant.`,
+          existingUser: (data.existingUser as Partial<StaffUser> | undefined) ?? null,
+        });
+        return;
+      }
       if (!res.ok) {
         setStaffError(data.error || `Failed to update profile (${res.status}).`);
         return;
@@ -1481,17 +2125,19 @@ export default function AdminBookingsPage() {
     try {
       const res = await fetchWithTimeout('/api/staff', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: tenantHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           id: passwordTargetUser.id,
           userId: passwordTargetUser.id,
           targetEmail: passwordTargetUser.email,
           action: 'CHANGE_PASSWORD',
           password: nextStaffPassword,
-          actorEmail: activeStaff.email,
-          actorRole: activeStaff.role,
         }),
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setStaffError(data.error || `Failed to change password (${res.status}).`);
@@ -1518,12 +2164,15 @@ export default function AdminBookingsPage() {
     setStaffNotice(null);
     setDeletingStaffId(user.id);
     try {
-      const params = new URLSearchParams({
-        id: user.id,
-        actorEmail: activeStaff.email,
-        actorRole: activeStaff.role,
+      const params = new URLSearchParams({ id: user.id });
+      const res = await fetchWithTimeout(`/api/staff?${params.toString()}`, {
+        method: 'DELETE',
+        headers: tenantHeaders(),
       });
-      const res = await fetchWithTimeout(`/api/staff?${params.toString()}`, { method: 'DELETE' });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setStaffError(data.error || `Failed to delete user (${res.status}).`);
@@ -1552,19 +2201,23 @@ export default function AdminBookingsPage() {
       cta: String(restrictionCta),
       ctd: String(restrictionCtd),
     });
-    const res = await fetchWithTimeout(`/api/pms/restrictions?${params.toString()}`, { cache: 'no-store' });
+    const res = await fetchWithTimeout(`/api/pms/restrictions?${params.toString()}`, {
+      cache: 'no-store',
+      headers: tenantHeaders(),
+    });
     setRestrictionResult(JSON.stringify(await res.json(), null, 2));
   };
 
   const handleRunChannelSync = async () => {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (workerSecretInput.trim()) headers['x-worker-secret'] = workerSecretInput.trim();
+    const headers = tenantHeaders({ 'Content-Type': 'application/json' });
+    const secret = workerSecretRef.current.trim();
+    if (secret) headers['x-worker-secret'] = secret;
     const res = await fetchWithTimeout('/api/pms/channels/sync', {
       method: 'POST',
       headers,
       body: JSON.stringify({
         provider: channelProvider,
-        location: effectiveLocationFilter === 'All' ? 'Abuja' : effectiveLocationFilter,
+        location: effectiveLocationFilter === 'All' ? branchLocations[0] ?? 'Abuja' : effectiveLocationFilter,
       }),
     });
     const data = await res.json();
@@ -1572,8 +2225,9 @@ export default function AdminBookingsPage() {
   };
 
   const handleRunWorkerEndpoint = async (endpoint: '/api/pms/reconcile' | '/api/pms/outbox/dispatch') => {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (workerSecretInput.trim()) headers['x-worker-secret'] = workerSecretInput.trim();
+    const headers = tenantHeaders({ 'Content-Type': 'application/json' });
+    const secret = workerSecretRef.current.trim();
+    if (secret) headers['x-worker-secret'] = secret;
     const res = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers,
@@ -1587,8 +2241,9 @@ export default function AdminBookingsPage() {
 
   const handleIssueRefund = async (e: React.FormEvent) => {
     e.preventDefault();
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (workerSecretInput.trim()) headers['x-worker-secret'] = workerSecretInput.trim();
+    const headers = tenantHeaders({ 'Content-Type': 'application/json' });
+    const secret = workerSecretRef.current.trim();
+    if (secret) headers['x-worker-secret'] = secret;
     const res = await fetchWithTimeout('/api/pms/folios/refund', {
       method: 'POST',
       headers,
@@ -1618,7 +2273,7 @@ export default function AdminBookingsPage() {
     const method = editingMenuId ? 'PATCH' : 'POST';
     const res = await fetchWithTimeout('/api/menu-chart', {
       method,
-      headers: { 'Content-Type': 'application/json' },
+      headers: tenantHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         ...(editingMenuId ? { id: editingMenuId } : {}),
         name: menuName.trim(),
@@ -1626,10 +2281,12 @@ export default function AdminBookingsPage() {
         priceNGN: Math.max(0, Math.round(Number(menuPriceNGN) || 0)),
         description: menuDescription.trim(),
         isAvailable: menuAvailable,
-        actorEmail: activeStaff.email,
-        actorRole: activeStaff.role,
       }),
     });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       setMenuNotice(data.error || 'Could not save menu item.');
@@ -1646,14 +2303,15 @@ export default function AdminBookingsPage() {
     setMenuBusyId(item.id);
     setMenuNotice(null);
     try {
-      const params = new URLSearchParams({
-        id: item.id,
-        actorEmail: activeStaff.email,
-        actorRole: activeStaff.role,
-      });
+      const params = new URLSearchParams({ id: item.id });
       const res = await fetchWithTimeout(`/api/menu-chart?${params.toString()}`, {
         method: 'DELETE',
+        headers: tenantHeaders(),
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setMenuNotice(data.error || 'Could not delete menu item.');
@@ -1678,14 +2336,13 @@ export default function AdminBookingsPage() {
     }
     const res = await fetchWithTimeout('/api/service-requests', {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        requestId,
-        status: nextStatus,
-        actorEmail: activeStaff?.email,
-        actorRole: activeStaff?.role,
-      }),
+      headers: tenantHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ requestId, status: nextStatus }),
     });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
     if (res.ok) {
       setServiceRequests((prev) =>
         prev.map((r) => (r.requestId === requestId ? { ...r, status: nextStatus } : r))
@@ -1719,15 +2376,23 @@ export default function AdminBookingsPage() {
   const handleAddOrUpdateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEditRoomOrUnitPrice || !activeStaff) return;
+    if (!editingUnitId && roomQuotaReached && activeSubscriptionPlan) {
+      setUnitStatusMsg(
+        `Room quota reached (${units.length}/${activeSubscriptionPlan.maxRooms} on ${activeSubscriptionPlan.plan}).`
+      );
+      return;
+    }
     const rawRate = Number(newNightlyRateNGN);
     if (!newRoomName.trim() || !newUnitCode.trim() || !rawRate || rawRate <= 0) return;
     const discountPct = canEditDiscount ? Math.min(100, Math.max(0, Number(discountPercent) || 0)) : 0;
     const effectiveRateNGN = Math.max(1, Math.round(rawRate * (1 - discountPct / 100)));
-    const targetRoomLoc: LocationName = hasAllLocationAccess ? newLocation : assignedBranch ?? 'Abuja';
+    const targetRoomLoc: LocationName = hasAllLocationAccess
+      ? newLocation
+      : assignedBranch ?? branchLocations[0] ?? 'Abuja';
 
     const res = await fetchWithTimeout('/api/properties', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: tenantHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         ...(editingUnitId ? { id: editingUnitId } : {}),
         location: targetRoomLoc,
@@ -1736,10 +2401,12 @@ export default function AdminBookingsPage() {
         unitCode: newUnitCode.trim().toUpperCase(),
         category: newCategory,
         nightlyRateNGN: effectiveRateNGN,
-        actorEmail: activeStaff.email,
-        actorRole: activeStaff.role,
       }),
     });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       setUnitStatusMsg(data.error || 'Could not save room.');
@@ -1763,12 +2430,15 @@ export default function AdminBookingsPage() {
         id: unit.id,
         unitCode: unit.unitCode,
         location: unit.location,
-        actorEmail: activeStaff.email,
-        actorRole: activeStaff.role,
       });
       const res = await fetchWithTimeout(`/api/properties?${params.toString()}`, {
         method: 'DELETE',
+        headers: tenantHeaders(),
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setUnitStatusMsg(data.error || 'Could not delete room.');
@@ -1787,15 +2457,17 @@ export default function AdminBookingsPage() {
     e.preventDefault();
     const res = await fetchWithTimeout('/api/currencies', {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: tenantHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         ngnPerUsd: Number(ngnPerUsd),
         ngnPerEur: Number(ngnPerEur),
         ngnPerGbp: Number(ngnPerGbp),
-        actorEmail: activeStaff?.email,
-        actorRole: activeStaff?.role,
       }),
     });
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
     setFxMessage(res.ok ? 'FX rates updated.' : 'Could not update FX rates.');
   };
 
@@ -1824,12 +2496,16 @@ export default function AdminBookingsPage() {
         {
           method: 'PATCH',
           cache: 'no-store',
-          headers: { 'Content-Type': 'application/json' },
+          headers: tenantHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(
             apiAction ? { action: apiAction } : { status: nextStatus }
           ),
         }
       );
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setBookingActionError(
@@ -1898,18 +2574,39 @@ export default function AdminBookingsPage() {
     };
     setRoleMatrix(updated);
     writeStoredRoleMatrix(updated);
-    await fetchWithTimeout('/api/permissions', {
+    const res = await fetchWithTimeout('/api/permissions', {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: tenantHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         role: selectedConfigRole,
         permissions: draftPermissions,
-        actorEmail: activeStaff.email,
-        actorRole: activeStaff.role,
       }),
     });
-    setPermissionMessage(`Saved permissions for ${selectedConfigRole}.`);
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    setPermissionMessage(
+      res.ok
+        ? data.message || `Saved permissions for ${selectedConfigRole}.`
+        : data.error || 'Could not save permissions.'
+    );
   };
+
+  const filteredSubscriptions = useMemo(() => {
+    return subscriptions.filter((s) => {
+      if (subPlanFilter !== 'ALL' && s.plan !== subPlanFilter) return false;
+      if (subStatusFilter !== 'ALL' && s.status !== subStatusFilter) return false;
+      if (subSearch.trim()) {
+        const q = subSearch.trim().toLowerCase();
+        return `${s.tenantId} ${s.propertyName} ${s.slug} ${s.contactEmail} ${s.customDomain ?? ''}`
+          .toLowerCase()
+          .includes(q);
+      }
+      return true;
+    });
+  }, [subscriptions, subPlanFilter, subStatusFilter, subSearch]);
 
   const filteredBookings = useMemo(() => {
     return bookings.filter((item) => {
@@ -2128,7 +2825,21 @@ export default function AdminBookingsPage() {
         <main className="flex-1 flex items-center justify-center px-4 py-12">
           {authMode === 'LOGIN' ? (
             <form onSubmit={handleStaffLogin} className="bg-white border rounded-xl max-w-md w-full p-7 shadow-lg space-y-4">
-              <h1 className="font-serif text-2xl font-bold">Staff Sign-In Required</h1>
+              <div>
+                <p className="text-[10px] uppercase tracking-[0.2em] text-[#dfa974] font-bold">Tenant-Scoped PMS Auth</p>
+                <h1 className="font-serif text-2xl font-bold mt-1">Staff Sign-In Required</h1>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-stone-600 mb-1">Tenant / Property ID</label>
+                <input
+                  type="text"
+                  value={loginTenantId}
+                  onChange={(e) => setLoginTenantId(e.target.value)}
+                  placeholder={DEFAULT_TENANT_ID}
+                  required
+                  className="w-full border rounded px-3 py-2 text-sm font-mono"
+                />
+              </div>
               <input type="email" value={loginEmail} onChange={(e) => setLoginEmail(e.target.value)} placeholder="Staff Email" required className="w-full border rounded px-3 py-2 text-sm" />
               <input type="password" value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} placeholder="Password" required className="w-full border rounded px-3 py-2 text-sm" />
               {loginMessage ? <p className="text-xs text-red-700">{loginMessage}</p> : null}
@@ -2222,7 +2933,9 @@ export default function AdminBookingsPage() {
           <div className="bg-[#19191a] text-white px-4 py-3.5 flex items-center justify-between">
             <div>
               <p className="text-[10px] uppercase tracking-[0.2em] text-[#dfa974] font-bold">Abmato PMS Sidebar</p>
-              <p className="font-serif text-sm font-bold">{hasAllLocationAccess ? 'All Branches' : assignedBranch}</p>
+              <p className="font-serif text-sm font-bold">
+                {hasAllLocationAccess ? `All Branches · ${activeTenantOverride}` : assignedBranch}
+              </p>
             </div>
             <button type="button" onClick={() => setSidebarOpen((p) => !p)} className="lg:hidden text-xs px-2 py-1 rounded bg-stone-800">
               {sidebarOpen ? 'Hide' : 'Pages'}
@@ -2254,24 +2967,41 @@ export default function AdminBookingsPage() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white border rounded-xl p-5">
             <div>
               <p className="text-xs uppercase tracking-[0.2em] text-[#dfa974] font-bold">
-                {activeStaff.fullName} ({activeStaff.role}) &bull; {currentPageMeta.title}
+                {activeStaff.fullName} ({activeStaff.role}) &bull; {activeTenantOverride} &bull; {currentPageMeta.title}
               </p>
               <h1 className="font-serif text-2xl sm:text-3xl font-bold mt-1">{currentPageMeta.title}</h1>
               <p className="text-xs text-stone-500 mt-1">{currentPageMeta.subtitle}</p>
             </div>
-            <div className="flex flex-wrap gap-2">
-              <Link href="/pms/finance" className="border px-3.5 py-2 rounded text-xs font-semibold">Finance Page</Link>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isSuperAdmin && subscriptions.length > 0 && (
+                <select
+                  value={activeTenantOverride}
+                  onChange={(e) => handleSwitchTenantContext(e.target.value)}
+                  aria-label="Active tenant context"
+                  className="border border-stone-300 bg-stone-50 px-2.5 py-2 rounded text-xs font-mono"
+                >
+                  {subscriptions.map((sub) => (
+                    <option key={sub.tenantId} value={sub.tenantId}>
+                      {sub.tenantId} ({sub.status})
+                    </option>
+                  ))}
+                  {!subscriptions.some((s) => s.tenantId === DEFAULT_TENANT_ID) && (
+                    <option value={DEFAULT_TENANT_ID}>{DEFAULT_TENANT_ID}</option>
+                  )}
+                </select>
+              )}
+              <Link href="/pms/finance" className="border px-3.5 py-2 rounded text-xs font-semibold whitespace-nowrap">Finance Page</Link>
               <button
                 type="button"
                 onClick={openMyProfileModal}
-                className="border border-stone-300 bg-white hover:border-[#dfa974] px-3.5 py-2 rounded text-xs font-semibold cursor-pointer"
+                className="border border-stone-300 bg-white hover:border-[#dfa974] px-3.5 py-2 rounded text-xs font-semibold whitespace-nowrap cursor-pointer"
               >
                 My Profile
               </button>
-              <button type="button" onClick={() => void handleStaffLogout()} className="border border-rose-300 bg-rose-50 text-rose-700 px-3.5 py-2 rounded text-xs font-semibold cursor-pointer">
+              <button type="button" onClick={() => void handleStaffLogout()} className="border border-rose-300 bg-rose-50 text-rose-700 px-3.5 py-2 rounded text-xs font-semibold whitespace-nowrap cursor-pointer">
                 Sign Out
               </button>
-              <button type="button" onClick={refreshActiveTabData} className="bg-[#dfa974] text-white px-4 py-2 rounded text-xs font-semibold uppercase cursor-pointer">
+              <button type="button" onClick={refreshActiveTabData} className="bg-[#dfa974] text-white px-4 py-2 rounded text-xs font-semibold uppercase whitespace-nowrap cursor-pointer">
                 Refresh
               </button>
             </div>
@@ -2300,7 +3030,7 @@ export default function AdminBookingsPage() {
           <div className="bg-white border rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
             <input type="text" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} placeholder="Search ref, guest, email, room code..." className="border rounded px-3 py-1.5 text-sm flex-1 min-w-[200px]" />
             <div className="flex flex-wrap gap-1.5">
-              {(hasAllLocationAccess ? LOCATION_FILTERS : allowedBranchLocations).map((loc) => (
+              {(hasAllLocationAccess ? locationFilters : allowedBranchLocations).map((loc) => (
                 <button
                   key={loc}
                   type="button"
@@ -2314,6 +3044,337 @@ export default function AdminBookingsPage() {
               ))}
             </div>
           </div>
+
+          {effectivePage === 'tenants' && isSuperAdmin && (
+            <section className="space-y-6">
+              {subError ? (
+                <p className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-4 py-2.5">
+                  {subError}
+                </p>
+              ) : null}
+              {subNotice ? (
+                <p className="text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-2.5">
+                  {subNotice}
+                </p>
+              ) : null}
+
+              <form onSubmit={handleCreateSubscription} className="bg-white border rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-serif text-lg font-bold">Register New Hotel / Vacation Home Subscription</h2>
+                    <p className="text-xs text-stone-500">
+                      Provision plan quotas, status, custom domain, feature flags, and initial owner account without code changes.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleExportSubscriptionsCsv}
+                    className="border rounded px-3 py-1.5 text-xs font-semibold hover:bg-stone-50 cursor-pointer"
+                  >
+                    Export CSV
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <input
+                    type="text"
+                    value={subPropertyName}
+                    onChange={(e) => setSubPropertyName(e.target.value)}
+                    placeholder="Property / Hotel Name"
+                    required
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="text"
+                    value={subTenantId}
+                    onChange={(e) => setSubTenantId(e.target.value)}
+                    placeholder="Tenant ID (e.g. ten_lagos_royal)"
+                    className="border rounded px-3 py-2 text-sm font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={subCustomDomain}
+                    onChange={(e) => setSubCustomDomain(e.target.value)}
+                    placeholder="Custom Domain (optional)"
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="email"
+                    value={subContactEmail}
+                    onChange={(e) => setSubContactEmail(e.target.value)}
+                    placeholder="Owner / Billing Email"
+                    required
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+
+                  <select
+                    value={subPlan}
+                    onChange={(e) => handlePlanPresetChange(e.target.value as SubscriptionPlan)}
+                    className="border rounded px-3 py-2 text-sm"
+                  >
+                    <option value="STARTER">STARTER (₦45,000/mo)</option>
+                    <option value="GROWTH">GROWTH (₦120,000/mo)</option>
+                    <option value="ENTERPRISE">ENTERPRISE (₦320,000/mo)</option>
+                  </select>
+                  <select
+                    value={subStatus}
+                    onChange={(e) => setSubStatus(e.target.value as SubscriptionStatus)}
+                    className="border rounded px-3 py-2 text-sm"
+                  >
+                    <option value="ACTIVE">ACTIVE</option>
+                    <option value="TRIAL">TRIAL</option>
+                    <option value="SUSPENDED">SUSPENDED</option>
+                  </select>
+                  <select
+                    value={subCurrency}
+                    onChange={(e) => setSubCurrency(e.target.value as CurrencyCode)}
+                    className="border rounded px-3 py-2 text-sm"
+                  >
+                    <option value="NGN">NGN</option>
+                    <option value="USD">USD</option>
+                    <option value="EUR">EUR</option>
+                    <option value="GBP">GBP</option>
+                  </select>
+                  <input
+                    type="number"
+                    min={7}
+                    value={subBillingDays}
+                    onChange={(e) => setSubBillingDays(e.target.value)}
+                    placeholder="Billing days"
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <input
+                    type="text"
+                    value={subBranchesText}
+                    onChange={(e) => setSubBranchesText(e.target.value)}
+                    placeholder="Branches (comma-separated)"
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                  <label className="text-xs text-stone-600 flex items-center justify-between border rounded px-3 py-2">
+                    <span>Max Rooms</span>
+                    <input type="number" min={1} value={subMaxRooms} onChange={(e) => setSubMaxRooms(e.target.value)} className="w-20 text-right font-semibold" />
+                  </label>
+                  <label className="text-xs text-stone-600 flex items-center justify-between border rounded px-3 py-2">
+                    <span>Max Staff</span>
+                    <input type="number" min={1} value={subMaxStaff} onChange={(e) => setSubMaxStaff(e.target.value)} className="w-20 text-right font-semibold" />
+                  </label>
+                  <label className="text-xs text-stone-600 flex items-center justify-between border rounded px-3 py-2">
+                    <span>Max Branches</span>
+                    <input type="number" min={1} value={subMaxBranches} onChange={(e) => setSubMaxBranches(e.target.value)} className="w-20 text-right font-semibold" />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap gap-4 text-xs font-medium text-stone-700">
+                  {(
+                    [
+                      ['otaSync', 'OTA Channel Sync'],
+                      ['menuChart', 'Menu Chart'],
+                      ['purchaseLedger', 'Purchase Ledger'],
+                      ['auditExport', 'Audit Export'],
+                    ] as Array<[keyof SubscriptionFeatureFlags, string]>
+                  ).map(([key, label]) => (
+                    <label key={key} className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={subFeatures[key]}
+                        onChange={(e) =>
+                          setSubFeatures((prev) => ({ ...prev, [key]: e.target.checked }))
+                        }
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </div>
+
+                <div className="border-t pt-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <input
+                    type="text"
+                    value={subOwnerName}
+                    onChange={(e) => setSubOwnerName(e.target.value)}
+                    placeholder="Initial Admin Name (optional)"
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="email"
+                    value={subOwnerEmail}
+                    onChange={(e) => setSubOwnerEmail(e.target.value)}
+                    placeholder="Initial Admin Email (optional)"
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="password"
+                    value={subOwnerPassword}
+                    onChange={(e) => setSubOwnerPassword(e.target.value)}
+                    placeholder="Initial Admin Password (8+ chars)"
+                    className="border rounded px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={subSubmitting}
+                  className="bg-[#19191a] text-white text-xs font-semibold uppercase px-5 py-2.5 rounded cursor-pointer disabled:opacity-50"
+                >
+                  {subSubmitting ? 'Provisioning...' : 'Register Subscription'}
+                </button>
+              </form>
+
+              <div className="bg-white border rounded-xl p-4 flex flex-wrap gap-2 items-center justify-between">
+                <input
+                  type="text"
+                  value={subSearch}
+                  onChange={(e) => setSubSearch(e.target.value)}
+                  placeholder="Filter subscriptions by tenant, name, domain, email..."
+                  className="border rounded px-3 py-1.5 text-sm flex-1 min-w-[220px]"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {(['ALL', 'STARTER', 'GROWTH', 'ENTERPRISE'] as const).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setSubPlanFilter(p)}
+                      className={`px-3 py-1 rounded text-xs font-semibold cursor-pointer ${
+                        subPlanFilter === p ? 'bg-[#19191a] text-white' : 'bg-stone-100'
+                      }`}
+                    >
+                      {p}
+                    </button>
+                  ))}
+                  {(['ALL', 'ACTIVE', 'TRIAL', 'SUSPENDED'] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => setSubStatusFilter(st)}
+                      className={`px-3 py-1 rounded text-xs font-semibold cursor-pointer ${
+                        subStatusFilter === st ? 'bg-[#dfa974] text-white' : 'bg-stone-100'
+                      }`}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="bg-white border rounded-xl overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-stone-100 text-xs uppercase">
+                    <tr>
+                      <th className="py-3 px-4">Tenant / Property</th>
+                      <th className="py-3 px-4">Plan &amp; Quotas</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4">Renewal</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {subLoading ? (
+                      <tr>
+                        <td colSpan={5} className="py-4 px-4 text-xs text-stone-500">
+                          Loading subscriptions...
+                        </td>
+                      </tr>
+                    ) : filteredSubscriptions.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-4 px-4 text-xs text-stone-500">
+                          No matching property subscriptions.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredSubscriptions.map((sub) => {
+                        const busy = subBusyId === sub.tenantId;
+                        return (
+                          <tr key={sub.tenantId}>
+                            <td className="py-3 px-4">
+                              <p className="font-semibold">{sub.propertyName}</p>
+                              <p className="font-mono text-xs text-stone-500">{sub.tenantId}</p>
+                              {sub.customDomain && (
+                                <p className="text-xs text-amber-700">{sub.customDomain}</p>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-xs">
+                              <p className="font-bold">{sub.plan} · {sub.primaryCurrency}</p>
+                              <p className="text-stone-500">
+                                Rooms: {sub.maxRooms} · Staff: {sub.maxStaff} · Branches: {sub.maxBranches}
+                              </p>
+                            </td>
+                            <td className="py-3 px-4">
+                              <span
+                                className={`text-[11px] font-bold px-2 py-0.5 rounded ${
+                                  sub.status === 'ACTIVE'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : sub.status === 'TRIAL'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-rose-100 text-rose-800'
+                                }`}
+                              >
+                                {sub.status}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-xs">{formatDateShort(sub.billingCycleEnd)}</td>
+                            <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleToggleSubscriptionStatus(sub)}
+                                className="border rounded px-2.5 py-1 text-xs font-semibold hover:bg-stone-50 cursor-pointer disabled:opacity-50"
+                              >
+                                {sub.status === 'ACTIVE' ? 'Suspend' : 'Activate'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleExtendSubscriptionBilling(sub, 30)}
+                                className="border rounded px-2.5 py-1 text-xs font-semibold hover:bg-stone-50 cursor-pointer disabled:opacity-50"
+                              >
+                                +30d
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSwitchTenantContext(sub.tenantId)}
+                                className="bg-[#19191a] text-white rounded px-2.5 py-1 text-xs font-semibold cursor-pointer"
+                              >
+                                Scope
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedSubInvite(sub)}
+                                className="border border-[#dfa974] text-[#9a6735] rounded px-2.5 py-1 text-xs font-semibold cursor-pointer"
+                              >
+                                Onboarding
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {selectedSubInvite && (
+                <div className="bg-white border-2 border-[#dfa974] rounded-xl p-5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-serif text-base font-bold">
+                      Tenant Onboarding Kit — {selectedSubInvite.propertyName}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSubInvite(null)}
+                      className="text-stone-500 hover:text-stone-900 cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <p className="font-mono bg-stone-50 border rounded p-3">
+                    Tenant ID: {selectedSubInvite.tenantId} | Plan: {selectedSubInvite.plan} | Login Header: x-tenant-id: {selectedSubInvite.tenantId}
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
 
           {effectivePage === 'restrictions' && (
             <form onSubmit={handleEvaluateRestrictions} className="bg-white border rounded-xl p-6 space-y-4 max-w-2xl">
@@ -2415,6 +3476,17 @@ export default function AdminBookingsPage() {
 
           {effectivePage === 'rooms' && (
             <section className="space-y-4">
+              {activeSubscriptionPlan && (
+                <div className="bg-white border rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>
+                    Plan quota: <strong>{units.length} / {activeSubscriptionPlan.maxRooms}</strong> rooms on{' '}
+                    <strong>{activeSubscriptionPlan.plan}</strong>
+                  </span>
+                  {roomQuotaReached && (
+                    <span className="font-semibold text-amber-800">Quota reached — upgrade plan to add new units</span>
+                  )}
+                </div>
+              )}
               <form
                 ref={roomFormRef}
                 onSubmit={handleAddOrUpdateRoom}
@@ -2820,7 +3892,31 @@ export default function AdminBookingsPage() {
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    const rec: PurchaseOrderRecord = {
+                    const res = await fetchWithTimeout('/api/purchase', {
+                      method: 'POST',
+                      headers: tenantHeaders({ 'Content-Type': 'application/json' }),
+                      body: JSON.stringify({
+                        kind: 'PURCHASE_ORDER',
+                        purchaseOrder: {
+                          supplierId: suppliers[0]?.id ?? 'SUP-1',
+                          supplierName: suppliers[0]?.name ?? 'Supplier',
+                          location: poLocation,
+                          itemsSummary: poItemsSummary.trim(),
+                          totalAmountNGN: Number(poAmountNGN) || 0,
+                          status: 'ORDERED',
+                        },
+                      }),
+                    });
+                    if (res.status === 401) {
+                      handleUnauthorized();
+                      return;
+                    }
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                      setPurchaseNotice(data.error || 'Could not persist PO.');
+                      return;
+                    }
+                    const rec: PurchaseOrderRecord = data.purchaseOrder ?? {
                       id: `po-${Date.now()}`,
                       poNumber: `PO-${Date.now().toString().slice(-5)}`,
                       supplierId: suppliers[0]?.id ?? 'SUP-1',
@@ -2864,6 +3960,17 @@ export default function AdminBookingsPage() {
 
           {effectivePage === 'staff' && (
             <div className="space-y-5">
+              {activeSubscriptionPlan && (
+                <div className="bg-white border rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>
+                    Staff quota: <strong>{staffUsers.length} / {activeSubscriptionPlan.maxStaff}</strong> users on{' '}
+                    <strong>{activeSubscriptionPlan.plan}</strong>
+                  </span>
+                  {staffQuotaReached && (
+                    <span className="font-semibold text-amber-800">Quota reached — upgrade plan to create new accounts</span>
+                  )}
+                </div>
+              )}
               {staffNotice ? (
                 <p className="text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-2.5">
                   {staffNotice}
@@ -2892,6 +3999,7 @@ export default function AdminBookingsPage() {
                     className="border rounded px-3 py-2 text-sm"
                   />
                   <input
+                    ref={newStaffEmailInputRef}
                     type="email"
                     name="new_staff_email"
                     autoComplete="off"
@@ -2927,7 +4035,7 @@ export default function AdminBookingsPage() {
                     className="border rounded px-3 py-2 text-sm"
                   >
                     <option value="ALL">ALL</option>
-                    {BRANCH_LOCATIONS.map((loc) => (
+                    {branchLocations.map((loc) => (
                       <option key={loc} value={loc}>{loc}</option>
                     ))}
                   </select>
@@ -3028,7 +4136,7 @@ export default function AdminBookingsPage() {
                       className="border rounded px-3 py-2 text-sm"
                     >
                       <option value="ALL">ALL</option>
-                      {BRANCH_LOCATIONS.map((loc) => (
+                      {branchLocations.map((loc) => (
                         <option key={loc} value={loc}>{loc}</option>
                       ))}
                     </select>
@@ -3142,6 +4250,38 @@ export default function AdminBookingsPage() {
           )}
         </main>
       </div>
+
+      <DuplicateAccountDialog
+        open={Boolean(duplicateAccountDialog)}
+        info={duplicateAccountDialog}
+        onClose={() => setDuplicateAccountDialog(null)}
+        onEditExisting={(existing) => {
+          const matched =
+            staffUsers.find(
+              (u) =>
+                (existing.id && u.id === existing.id) ||
+                (existing.email &&
+                  u.email.toLowerCase() === existing.email.toLowerCase())
+            ) ?? null;
+          if (matched) {
+            openEditStaff(matched);
+          } else if (existing.email) {
+            openEditStaff({
+              id: existing.id || '',
+              fullName: existing.fullName || duplicateAccountDialog?.fullName || '',
+              email: existing.email,
+              role: (existing.role as StaffRole) || 'RECEPTIONIST',
+              location: (existing.location as LocationName | 'ALL') || 'Abuja',
+              isActive: existing.isActive !== false,
+              createdAt: existing.createdAt || '',
+            });
+          }
+        }}
+        onUseDifferentEmail={() => {
+          setNewStaffEmail('');
+          window.requestAnimationFrame(() => newStaffEmailInputRef.current?.focus());
+        }}
+      />
 
       {myProfileOpen && activeStaff && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">

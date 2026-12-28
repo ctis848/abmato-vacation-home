@@ -27,6 +27,14 @@ type CatalogUnitWithOccupancy = PropertyUnit & {
   isCurrentlyOccupied?: boolean;
 };
 
+interface BranchOption {
+  id: string;
+  code: string;
+  name: string;
+  cityLabel: string;
+  website?: string;
+}
+
 const CATEGORIES: CategoryFilter[] = [
   'All',
   'Single Room',
@@ -45,6 +53,7 @@ const MENU_DEPARTMENTS: Array<'All' | ServiceDepartment> = [
 
 const PENDING_CHECKOUT_STORAGE_KEY = 'abmato_pending_checkout';
 const CONFIRMED_BOOKINGS_STORAGE_KEY = 'abmato_confirmed_bookings';
+const DEFAULT_TENANT_SLUG = 'abmato';
 
 const BLOCKING_BOOKING_STATUSES = new Set([
   'CONFIRMED',
@@ -135,6 +144,22 @@ function rangesOverlap(
     return false;
   }
   return aStart < bEnd && aEnd > bStart;
+}
+
+function ensureLagosPs5Amenity(
+  unit: CatalogUnitWithOccupancy
+): CatalogUnitWithOccupancy {
+  const label = `${unit.name} ${unit.apartmentName ?? ''} ${unit.location}`.toLowerCase();
+  const isLagosCanadaOrAmerican =
+    label.includes('lagos') &&
+    (label.includes('canada') || label.includes('american'));
+
+  if (!isLagosCanadaOrAmerican) return unit;
+  const amenities = Array.isArray(unit.amenities) ? [...unit.amenities] : [];
+  if (!amenities.some((a) => a.toLowerCase().includes('ps5'))) {
+    amenities.push('PS5');
+  }
+  return { ...unit, amenities };
 }
 
 function bookingMatchesUnit(b: BookingRecord, unit: PropertyUnit): boolean {
@@ -287,8 +312,17 @@ function bookingStatusBadgeClass(status: string): string {
 
 export default function HomePage() {
   const [currency, setCurrency] = useState<CurrencyCode>('NGN');
-  const [catalog, setCatalog] = useState<CatalogUnitWithOccupancy[]>(
-    ABMATO_PROPERTIES
+  const [branches, setBranches] = useState<BranchOption[]>(
+    ABMATO_LOCATIONS.map((loc) => ({
+      id: loc.id,
+      code: loc.id.slice(0, 3).toUpperCase(),
+      name: loc.name,
+      cityLabel: loc.cityLabel,
+      website: loc.website,
+    }))
+  );
+  const [catalog, setCatalog] = useState<CatalogUnitWithOccupancy[]>(() =>
+    ABMATO_PROPERTIES.map(ensureLagosPs5Amenity)
   );
   const [selectedLocation, setSelectedLocation] = useState<
     'All' | LocationName
@@ -314,6 +348,7 @@ export default function HomePage() {
     useState<boolean>(false);
 
   const [lookupQuery, setLookupQuery] = useState<string>('');
+  const [lookupEmail, setLookupEmail] = useState<string>('');
   const [lookupLoading, setLookupLoading] = useState<boolean>(false);
   const [lookupMessage, setLookupMessage] = useState<string | null>(null);
 
@@ -344,13 +379,31 @@ export default function HomePage() {
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
   const [bookingsModalOpen, setBookingsModalOpen] = useState<boolean>(false);
 
+  const resetToHomeState = useCallback(() => {
+    setDetailUnit(null);
+    setBookingUnit(null);
+    setBookingsModalOpen(false);
+    setAvailabilityAlert(null);
+    setSelectedLocation('All');
+    setSelectedCategory('All');
+    setSearchQuery('');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
   const syncCatalog = useCallback(async () => {
     try {
-      const propRes = await fetch('/api/properties', { cache: 'no-store' });
+      const propRes = await fetch('/api/properties', {
+        cache: 'no-store',
+        headers: { 'x-tenant-slug': DEFAULT_TENANT_SLUG },
+      });
       if (propRes.ok) {
         const propData = await propRes.json();
         if (Array.isArray(propData.units) && propData.units.length > 0) {
-          setCatalog(propData.units as CatalogUnitWithOccupancy[]);
+          setCatalog(
+            (propData.units as CatalogUnitWithOccupancy[]).map(
+              ensureLagosPs5Amenity
+            )
+          );
         }
       }
     } catch {
@@ -363,10 +416,17 @@ export default function HomePage() {
 
     async function syncLiveCatalogMenuAndFx() {
       try {
-        const [propRes, menuRes, fxRes] = await Promise.all([
-          fetch('/api/properties', { cache: 'no-store' }),
+        const [propRes, menuRes, fxRes, branchRes] = await Promise.all([
+          fetch('/api/properties', {
+            cache: 'no-store',
+            headers: { 'x-tenant-slug': DEFAULT_TENANT_SLUG },
+          }),
           fetch('/api/menu-chart', { cache: 'no-store' }),
           fetch('/api/currencies', { cache: 'no-store' }),
+          fetch('/api/branches', {
+            cache: 'no-store',
+            headers: { 'x-tenant-slug': DEFAULT_TENANT_SLUG },
+          }),
         ]);
         if (!active) return;
 
@@ -378,7 +438,11 @@ export default function HomePage() {
         if (propRes.ok) {
           const propData = await propRes.json();
           if (Array.isArray(propData.units) && propData.units.length > 0) {
-            setCatalog(propData.units as CatalogUnitWithOccupancy[]);
+            setCatalog(
+              (propData.units as CatalogUnitWithOccupancy[]).map(
+                ensureLagosPs5Amenity
+              )
+            );
           }
         }
 
@@ -391,6 +455,33 @@ export default function HomePage() {
 
         if (fxRes.ok) {
           await fxRes.json().catch(() => null);
+        }
+
+        if (branchRes.ok) {
+          const branchData = await branchRes.json().catch(() => null);
+          if (Array.isArray(branchData?.branches) && branchData.branches.length > 0) {
+            const mapped: BranchOption[] = branchData.branches.map(
+              (b: Record<string, unknown>) => {
+                const name = String(b.name ?? '');
+                const staticMeta = ABMATO_LOCATIONS.find(
+                  (loc) => loc.id.toLowerCase() === name.toLowerCase()
+                );
+                return {
+                  id: String(b.id ?? name),
+                  code: String(b.code ?? name.slice(0, 3).toUpperCase()),
+                  name,
+                  cityLabel: String(b.cityLabel ?? staticMeta?.cityLabel ?? name),
+                  website: staticMeta?.website ?? 'www.abmatos.com',
+                };
+              }
+            );
+            setBranches(mapped);
+            setServiceLocation((prev) =>
+              mapped.some((m) => m.name === prev)
+                ? prev
+                : (mapped[0]?.name as LocationName) || 'Abuja'
+            );
+          }
         }
       } catch {
         // Fallback to initial catalog state
@@ -492,10 +583,13 @@ export default function HomePage() {
         void syncCatalog();
 
         const lookupTarget = settledRef || params.txRef;
-        if (lookupTarget) {
+        const emailForLookup = params.guestEmail?.trim() || lookupEmail.trim();
+        if (lookupTarget && emailForLookup) {
           try {
             const lookupRes = await fetch(
-              `/api/bookings?reference=${encodeURIComponent(lookupTarget)}`,
+              `/api/bookings?reference=${encodeURIComponent(
+                lookupTarget
+              )}&email=${encodeURIComponent(emailForLookup)}`,
               { cache: 'no-store' }
             );
             if (lookupRes.ok) {
@@ -546,13 +640,14 @@ export default function HomePage() {
               : 'Payment Verified & Settled',
             detail: confirmedRecord
               ? `${confirmedRecord.unit.name} is ${confirmedRecord.status}. Open My Bookings to view receipts or check in online.`
-              : 'Payment was verified by Flutterwave. Use Lookup by Reference or Email in My Bookings if your hold is still reconciling.',
+              : 'Payment was verified by Flutterwave. Use Lookup by Reference + Email in My Bookings if your hold is still reconciling.',
             txRef: params.txRef,
             transactionId: params.transactionId,
             bookingReference: confirmedRecord?.bookingReference ?? settledRef,
           });
           if (confirmedRecord?.guest.email) {
-            setLookupQuery(confirmedRecord.guest.email);
+            setLookupEmail(confirmedRecord.guest.email);
+            setLookupQuery(confirmedRecord.bookingReference);
           }
           window.sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
           setBookingsModalOpen(true);
@@ -562,7 +657,7 @@ export default function HomePage() {
             title: 'Payment Received — Reconciling Booking',
             detail:
               verifyData?.error ||
-              'Could not immediately match the booking in My Bookings. Click Check Status or search by your booking reference / email.',
+              'Could not immediately match the booking in My Bookings. Click Check Status or search by your booking reference + email.',
             txRef: params.txRef,
             transactionId: params.transactionId,
             bookingReference: settledRef,
@@ -583,7 +678,7 @@ export default function HomePage() {
         setIsVerifyingCallback(false);
       }
     },
-    [refreshBookings, syncCatalog]
+    [lookupEmail, refreshBookings, syncCatalog]
   );
 
   useEffect(() => {
@@ -648,7 +743,8 @@ export default function HomePage() {
         setGuests(pending.guests);
       }
       if (pending?.currency) setCurrency(pending.currency);
-      if (pending?.guest?.email) setLookupQuery(pending.guest.email);
+      if (pending?.guest?.email) setLookupEmail(pending.guest.email);
+      if (pending?.bookingReference) setLookupQuery(pending.bookingReference);
 
       void runServerVerification({
         txRef: txRefParam || pending?.paymentReference,
@@ -664,9 +760,11 @@ export default function HomePage() {
 
   const handleLookupBookings = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const query = lookupQuery.trim();
+    const refQuery = lookupQuery.trim();
+    const emailQuery = lookupEmail.trim();
     setLookupMessage(null);
-    if (!query) {
+
+    if (!refQuery && !emailQuery) {
       setLookupLoading(true);
       await refreshBookings();
       setLookupLoading(false);
@@ -675,10 +773,14 @@ export default function HomePage() {
 
     setLookupLoading(true);
     try {
-      const isEmail = query.includes('@');
-      const endpoint = isEmail
-        ? `/api/bookings?email=${encodeURIComponent(query)}`
-        : `/api/bookings?reference=${encodeURIComponent(query)}`;
+      const endpoint =
+        refQuery && emailQuery
+          ? `/api/bookings?reference=${encodeURIComponent(
+              refQuery
+            )}&email=${encodeURIComponent(emailQuery)}`
+          : emailQuery
+          ? `/api/bookings?email=${encodeURIComponent(emailQuery)}`
+          : `/api/bookings?reference=${encodeURIComponent(refQuery)}`;
 
       const res = await fetch(endpoint, { cache: 'no-store' });
       const data = await res.json().catch(() => null);
@@ -700,12 +802,13 @@ export default function HomePage() {
         });
         setLookupMessage(
           records.length > 0
-            ? `Found ${records.length} reservation(s) for ${query}.`
-            : `No reservations found for ${query}.`
+            ? `Found ${records.length} reservation(s) for ${emailQuery}.`
+            : `No reservations found for ${emailQuery}.`
         );
       } else {
         setLookupMessage(
-          data?.error || `No reservation found matching "${query}".`
+          data?.error ||
+            'Provide both booking reference and guest email to look up a single booking.'
         );
       }
     } catch {
@@ -934,29 +1037,21 @@ export default function HomePage() {
     searchQuery,
   ]);
 
-  const hiddenByGuestCapacityCount = useMemo(() => {
-    if (!ignoreGuestCap || guests <= 1) return 0;
-    return catalog.filter((unit) => {
-      if (selectedLocation !== 'All' && unit.location !== selectedLocation) {
-        return false;
-      }
-      return guests > unit.maxGuests;
-    }).length;
-  }, [catalog, selectedLocation, ignoreGuestCap, guests]);
-
   const filteredProperties = useMemo(() => {
     return capacityFilteredProperties.filter((unit) =>
       isUnitAvailable(unit, checkIn, checkOut, bookings)
     );
   }, [capacityFilteredProperties, checkIn, checkOut, bookings]);
 
-  const hiddenByDateLockCount =
-    capacityFilteredProperties.length - filteredProperties.length;
-
   const activeLocationSpec = useMemo(() => {
     if (selectedLocation === 'All') return null;
-    return ABMATO_LOCATIONS.find((l) => l.id === selectedLocation) ?? null;
-  }, [selectedLocation]);
+    return branches.find((b) => b.name === selectedLocation) ?? null;
+  }, [selectedLocation, branches]);
+
+  const branchSummaryText = useMemo(
+    () => branches.map((b) => b.name).join(' • '),
+    [branches]
+  );
 
   const handleBookingCreated = useCallback(
     (record: BookingRecord) => {
@@ -1109,14 +1204,13 @@ export default function HomePage() {
         <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-20 lg:py-28 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
           <div className="lg:col-span-7 space-y-5">
             <p className="text-xs uppercase tracking-[0.25em] text-[#dfa974] font-semibold">
-              Abmato Vacation Home &bull; Abuja &bull; Lagos &bull; Ogbomosho
+              Abmato Vacation Home &bull; {branchSummaryText}
             </p>
             <h1 className="font-serif text-4xl sm:text-5xl lg:text-6xl font-bold leading-tight">
               Abmato Vacation Home Across Nigeria.
             </h1>
             <p className="text-stone-200 text-base sm:text-lg max-w-2xl leading-relaxed">
-              Hospitality across <strong>Abuja</strong>, <strong>Lagos</strong>,
-              and <strong>Ogbomosho</strong> with rooms &amp; apartments,
+              Hospitality across {branchSummaryText} with rooms &amp; apartments,
               live Menu Chart ordering with Kitchen &amp; Frontdesk alerts,
               online guest check-in, and instant online payment in NGN, USD,
               EUR, or GBP.
@@ -1171,10 +1265,10 @@ export default function HomePage() {
                   className="w-full border border-stone-300 rounded px-3 py-2 focus:outline-none focus:border-[#dfa974]"
                 >
                   <option value="All">
-                    All Locations (Abuja, Lagos, Ogbomosho)
+                    All Locations ({branchSummaryText})
                   </option>
-                  {ABMATO_LOCATIONS.map((loc) => (
-                    <option key={loc.id} value={loc.id}>
+                  {branches.map((loc) => (
+                    <option key={loc.id} value={loc.name}>
                       {loc.name} ({loc.cityLabel})
                     </option>
                   ))}
@@ -1265,16 +1359,18 @@ export default function HomePage() {
 
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 -mt-6 relative z-10 w-full">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {ABMATO_LOCATIONS.map((loc) => {
-            const isSelected = selectedLocation === loc.id;
+          {branches.map((loc) => {
+            const isSelected = selectedLocation === loc.name;
             return (
               <button
                 key={loc.id}
                 type="button"
                 onClick={() =>
-                  setSelectedLocation(isSelected ? 'All' : loc.id)
+                  setSelectedLocation(
+                    isSelected ? 'All' : (loc.name as LocationName)
+                  )
                 }
-                className={`text-left rounded-xl p-4 border transition shadow-sm ${
+                className={`text-left rounded-xl p-4 border transition shadow-sm cursor-pointer ${
                   isSelected
                     ? 'bg-[#19191a] text-white border-[#dfa974]'
                     : 'bg-white text-stone-900 border-stone-200 hover:border-[#dfa974]'
@@ -1291,7 +1387,9 @@ export default function HomePage() {
                 <p className="font-serif text-lg font-bold mt-1">
                   {loc.cityLabel}
                 </p>
-                <p className="text-xs text-[#dfa974] mt-1">{loc.website}</p>
+                <p className="text-xs text-[#dfa974] mt-1">
+                  {loc.website || 'www.abmatos.com'}
+                </p>
               </button>
             );
           })}
@@ -1307,7 +1405,7 @@ export default function HomePage() {
             <p className="text-xs uppercase tracking-[0.2em] text-[#dfa974] font-bold">
               {activeLocationSpec
                 ? `${activeLocationSpec.name} — ${activeLocationSpec.cityLabel}`
-                : 'Abuja • Lagos • Ogbomosho'}
+                : branchSummaryText}
             </p>
             <h2 className="font-serif text-3xl sm:text-4xl font-bold text-stone-900 mt-1">
               Rooms &amp; Vacation Apartments
@@ -1335,28 +1433,6 @@ export default function HomePage() {
           </div>
         </div>
 
-        {(hiddenByGuestCapacityCount > 0 || hiddenByDateLockCount > 0) && (
-          <div className="mb-6 bg-stone-100 border border-stone-200 text-stone-700 rounded-xl px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3">
-            <span>
-              {hiddenByGuestCapacityCount > 0
-                ? `${hiddenByGuestCapacityCount} room(s) below ${guests} guests hidden. `
-                : ''}
-              {hiddenByDateLockCount > 0
-                ? `${hiddenByDateLockCount} room(s) hidden due to active bookings or date blocks.`
-                : ''}
-            </span>
-            {hiddenByGuestCapacityCount > 0 && (
-              <button
-                type="button"
-                onClick={() => setIgnoreGuestCap(true)}
-                className="text-[#dfa974] font-bold hover:underline cursor-pointer"
-              >
-                Show Single Rooms
-              </button>
-            )}
-          </div>
-        )}
-
         {availabilityAlert && (
           <div className="mb-6 bg-amber-50 border border-amber-300 text-amber-950 rounded-xl p-4 text-sm font-medium flex items-center justify-between gap-3">
             <span>{availabilityAlert}</span>
@@ -1380,13 +1456,7 @@ export default function HomePage() {
             </p>
             <button
               type="button"
-              onClick={() => {
-                setSelectedLocation('All');
-                setSelectedCategory('All');
-                setGuests(1);
-                setIgnoreGuestCap(true);
-                setSearchQuery('');
-              }}
+              onClick={resetToHomeState}
               className="bg-[#dfa974] text-white text-xs font-semibold uppercase tracking-wider px-5 py-2.5 rounded cursor-pointer"
             >
               Reset Filters
@@ -1399,7 +1469,7 @@ export default function HomePage() {
                 key={unit.id}
                 unit={unit}
                 currency={currency}
-                onSelectUnit={(u) => handleProceedToBooking(u)}
+                onSelectUnit={(u) => setDetailUnit(u)}
               />
             ))}
           </div>
@@ -1516,8 +1586,8 @@ export default function HomePage() {
                     }
                     className="w-full border border-stone-300 bg-white rounded px-3 py-2 text-sm"
                   >
-                    {ABMATO_LOCATIONS.map((l) => (
-                      <option key={l.id} value={l.id}>
+                    {branches.map((l) => (
+                      <option key={l.id} value={l.name}>
                         {l.name}
                       </option>
                     ))}
@@ -1688,49 +1758,6 @@ export default function HomePage() {
         </div>
       </section>
 
-      <section
-        id="services"
-        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 w-full"
-      >
-        <div className="text-center max-w-2xl mx-auto mb-10">
-          <p className="text-xs uppercase tracking-[0.2em] text-[#dfa974] font-bold">
-            Hospitality Standards
-          </p>
-          <h2 className="font-serif text-3xl sm:text-4xl font-bold text-stone-900 mt-1">
-            Designed for Comfort &amp; Peace of Mind
-          </h2>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-          {[
-            {
-              title: 'Three Nigerian Locations',
-              desc: 'Abuja, Lagos, and Ogbomosho properties with rooms & apartments and clear nightly rates.',
-            },
-            {
-              title: 'Kitchen, Bar & Room Service',
-              desc: 'Order meals, drinks, and room service with automatic Kitchen & Frontdesk alerts and live status tracking.',
-            },
-            {
-              title: 'Instant Booking & Receipts',
-              desc: 'Real-time date availability, transparent fee breakdowns, and downloadable booking receipts.',
-            },
-          ].map((srv) => (
-            <div
-              key={srv.title}
-              className="bg-white border border-stone-200 rounded-xl p-6 shadow-xs"
-            >
-              <h3 className="font-serif text-lg font-bold text-stone-900 mb-2">
-                {srv.title}
-              </h3>
-              <p className="text-sm text-stone-600 leading-relaxed">
-                {srv.desc}
-              </p>
-            </div>
-          ))}
-        </div>
-      </section>
-
       <footer
         id="about"
         className="mt-auto bg-[#19191a] text-stone-300 pt-14 pb-8"
@@ -1741,8 +1768,7 @@ export default function HomePage() {
               Abmato<span className="text-[#dfa974]">.</span>
             </p>
             <p className="text-sm text-stone-400 mt-3 leading-relaxed">
-              Abmato Vacation Home hospitality platform across Abuja, Lagos, and
-              Ogbomosho.
+              Abmato Vacation Home hospitality platform across {branchSummaryText}.
             </p>
           </div>
 
@@ -1751,18 +1777,11 @@ export default function HomePage() {
               Locations &amp; Contacts
             </h4>
             <ul className="space-y-2 text-sm text-stone-300">
-              <li>
-                <strong>Abuja:</strong> 09160914077, 09048659724 &bull;
-                info@abmatosabuja.com
-              </li>
-              <li>
-                <strong>Lagos:</strong> 09011883185 &bull;
-                info@abmatoslagos.com
-              </li>
-              <li>
-                <strong>Ogbomosho:</strong> 07041961027, 08160027749 &bull;
-                info@abmatosogbomoso.com
-              </li>
+              {branches.map((loc) => (
+                <li key={loc.id}>
+                  <strong>{loc.name}:</strong> {loc.cityLabel}
+                </li>
+              ))}
               <li>
                 <strong>Website:</strong> www.abmatos.com
               </li>
@@ -1785,7 +1804,16 @@ export default function HomePage() {
             &copy; {copyrightYear} Abmato Vacation Home (www.abmatos.com). All
             rights reserved.
           </p>
-          <p>Abuja &bull; Lagos &bull; Ogbomosho</p>
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={resetToHomeState}
+              className="text-stone-300 hover:text-[#dfa974] font-semibold transition cursor-pointer"
+            >
+              Back to Home
+            </button>
+            <span>{branchSummaryText}</span>
+          </div>
         </div>
       </footer>
 
@@ -1794,12 +1822,14 @@ export default function HomePage() {
           unit={detailUnit}
           currency={currency}
           onClose={() => setDetailUnit(null)}
+          onBackHome={resetToHomeState}
           onProceedToBooking={handleProceedToBooking}
         />
       )}
 
       {bookingUnit && (
         <BookingModal
+          key={bookingUnit.id}
           unit={bookingUnit}
           currency={currency}
           initialCheckIn={checkIn}
@@ -1813,7 +1843,7 @@ export default function HomePage() {
       {bookingsModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl max-w-2xl w-full max-h-[85vh] overflow-y-auto shadow-2xl border border-stone-200">
-            <div className="bg-[#19191a] text-white px-6 py-4 flex items-center justify-between sticky top-0">
+            <div className="bg-[#19191a] text-white px-6 py-4 flex items-center justify-between sticky top-0 gap-4">
               <div>
                 <h3 className="font-serif text-lg font-bold">
                   Reservations &amp; Online Check-In ({bookings.length})
@@ -1822,13 +1852,22 @@ export default function HomePage() {
                   Booking references, receipts, and guest self check-in
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setBookingsModalOpen(false)}
-                className="text-stone-300 hover:text-white text-2xl leading-none cursor-pointer"
-              >
-                &times;
-              </button>
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={resetToHomeState}
+                  className="text-xs font-semibold uppercase tracking-wider px-3 py-1.5 rounded border border-white/25 hover:border-[#dfa974] hover:text-[#dfa974] transition cursor-pointer"
+                >
+                  &larr; Back to Home
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBookingsModalOpen(false)}
+                  className="text-stone-300 hover:text-white text-2xl leading-none cursor-pointer"
+                >
+                  &times;
+                </button>
+              </div>
             </div>
 
             <div className="p-6 space-y-4">
@@ -1840,8 +1879,15 @@ export default function HomePage() {
                   type="text"
                   value={lookupQuery}
                   onChange={(e) => setLookupQuery(e.target.value)}
-                  placeholder="Lookup by Booking Ref (ABM-...) or Guest Email"
-                  className="flex-1 min-w-[220px] border border-stone-300 rounded px-3 py-2 text-sm"
+                  placeholder="Booking Ref (ABM-...)"
+                  className="flex-1 min-w-[160px] border border-stone-300 rounded px-3 py-2 text-sm"
+                />
+                <input
+                  type="email"
+                  value={lookupEmail}
+                  onChange={(e) => setLookupEmail(e.target.value)}
+                  placeholder="Guest Email"
+                  className="flex-1 min-w-[190px] border border-stone-300 rounded px-3 py-2 text-sm"
                 />
                 <button
                   type="submit"
@@ -1872,7 +1918,7 @@ export default function HomePage() {
 
               {bookings.length === 0 ? (
                 <p className="text-sm text-stone-500 text-center py-8">
-                  No reservations yet. Search by your booking reference or
+                  No reservations yet. Search by your booking reference and guest
                   email above, or select any room to book.
                 </p>
               ) : (

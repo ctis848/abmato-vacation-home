@@ -34,6 +34,13 @@ interface GlobalStaffMessengerContextValue {
 const GlobalStaffMessengerContext =
   createContext<GlobalStaffMessengerContextValue | null>(null);
 
+const STAFF_DIRECTORY_ROLES = new Set<string>([
+  'SUPER_ADMIN',
+  'ADMIN',
+  'CEO',
+  'MANAGER',
+]);
+
 export function useGlobalStaffMessenger(): GlobalStaffMessengerContextValue {
   const ctx = useContext(GlobalStaffMessengerContext);
   if (!ctx) {
@@ -53,42 +60,11 @@ export default function GlobalStaffMessengerProvider({
   const [staffUsers, setStaffUsers] = useState<StaffUser[]>([]);
   const [messages, setMessages] = useState<FloatingInternalMessage[]>([]);
   const msgCounterRef = useRef<number>(1);
+  const suspendedRef = useRef<boolean>(true);
 
-  const readStoredStaff = useCallback((): StaffUser | null => {
-    if (typeof window === 'undefined') return null;
-    try {
-      const raw = window.sessionStorage.getItem(STAFF_SESSION_STORAGE_KEY);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as StaffUser;
-      if (parsed?.email && parsed?.role && parsed?.isActive !== false) {
-        return parsed;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }, []);
-
-  const setActiveStaffSession = useCallback((user: StaffUser | null) => {
-    setActiveStaff(user);
-    if (typeof window === 'undefined') return;
-    try {
-      if (user) {
-        window.sessionStorage.setItem(
-          STAFF_SESSION_STORAGE_KEY,
-          JSON.stringify(user)
-        );
-      } else {
-        window.sessionStorage.removeItem(STAFF_SESSION_STORAGE_KEY);
-      }
-      window.dispatchEvent(new Event(STAFF_SESSION_EVENT));
-    } catch {
-      // Ignore storage write errors
-    }
-  }, []);
-
-  const clearStaffSession = useCallback(() => {
+  const clearLocalSessionState = useCallback(() => {
     setActiveStaff(null);
+    setStaffUsers([]);
     setMessages([]);
     if (typeof window === 'undefined') return;
     try {
@@ -99,25 +75,89 @@ export default function GlobalStaffMessengerProvider({
     }
   }, []);
 
+  const setActiveStaffSession = useCallback(
+    (user: StaffUser | null) => {
+      suspendedRef.current = !user;
+      setActiveStaff(user);
+      if (!user) {
+        clearLocalSessionState();
+        return;
+      }
+      if (typeof window === 'undefined') return;
+      try {
+        window.sessionStorage.setItem(
+          STAFF_SESSION_STORAGE_KEY,
+          JSON.stringify(user)
+        );
+        window.dispatchEvent(new Event(STAFF_SESSION_EVENT));
+      } catch {
+        // Ignore storage write errors
+      }
+    },
+    [clearLocalSessionState]
+  );
+
+  const clearStaffSession = useCallback(() => {
+    suspendedRef.current = true;
+    clearLocalSessionState();
+  }, [clearLocalSessionState]);
+
+  const verifySession = useCallback(async (): Promise<StaffUser | null> => {
+    try {
+      const res = await fetch('/api/auth/session', {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!res.ok) {
+        suspendedRef.current = true;
+        clearLocalSessionState();
+        return null;
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.authenticated && data?.user) {
+        suspendedRef.current = false;
+        const user = data.user as StaffUser;
+        setActiveStaff(user);
+        return user;
+      }
+      suspendedRef.current = true;
+      clearLocalSessionState();
+      return null;
+    } catch {
+      return null;
+    }
+  }, [clearLocalSessionState]);
+
   const refreshMessengerData = useCallback(async () => {
-    const currentUser = activeStaff ?? readStoredStaff();
-    if (!currentUser) return;
+    const currentUser = await verifySession();
+    if (!currentUser || suspendedRef.current) return;
 
     try {
+      const canLoadStaff = STAFF_DIRECTORY_ROLES.has(
+        String(currentUser.role).toUpperCase()
+      );
       const [staffRes, msgRes] = await Promise.all([
-        fetch('/api/staff', { cache: 'no-store' }),
-        fetch('/api/messages', { cache: 'no-store' }),
+        canLoadStaff
+          ? fetch('/api/staff', { credentials: 'include', cache: 'no-store' })
+          : Promise.resolve(null),
+        fetch('/api/messages', { credentials: 'include', cache: 'no-store' }),
       ]);
 
-      if (staffRes.ok) {
-        const sData = await staffRes.json();
+      if (staffRes?.status === 401 || msgRes.status === 401) {
+        suspendedRef.current = true;
+        clearLocalSessionState();
+        return;
+      }
+
+      if (staffRes?.ok) {
+        const sData = await staffRes.json().catch(() => ({}));
         if (Array.isArray(sData.users)) {
           setStaffUsers(sData.users as StaffUser[]);
         }
       }
 
       if (msgRes.ok) {
-        const mData = await msgRes.json();
+        const mData = await msgRes.json().catch(() => ({}));
         if (Array.isArray(mData.messages)) {
           setMessages((prev) => {
             const incoming = mData.messages as FloatingInternalMessage[];
@@ -133,25 +173,23 @@ export default function GlobalStaffMessengerProvider({
     } catch {
       // Keep existing state on network error
     }
-  }, [activeStaff, readStoredStaff]);
+  }, [verifySession, clearLocalSessionState]);
 
   useEffect(() => {
-    const restored = readStoredStaff();
-    if (restored) {
-      const initTimer = window.setTimeout(() => {
-        setActiveStaff(restored);
-      }, 0);
-      return () => window.clearTimeout(initTimer);
-    }
-  }, [readStoredStaff]);
+    let cancelled = false;
+    void (async () => {
+      const user = await verifySession();
+      if (cancelled || !user) return;
+      await refreshMessengerData();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [verifySession, refreshMessengerData]);
 
   useEffect(() => {
     const handleSync = () => {
-      const latest = readStoredStaff();
-      setActiveStaff(latest);
-      if (!latest) {
-        setMessages([]);
-      }
+      void verifySession();
     };
 
     window.addEventListener('storage', handleSync);
@@ -162,21 +200,20 @@ export default function GlobalStaffMessengerProvider({
       window.removeEventListener('focus', handleSync);
       window.removeEventListener(STAFF_SESSION_EVENT, handleSync);
     };
-  }, [readStoredStaff]);
+  }, [verifySession]);
 
   useEffect(() => {
-    if (!activeStaff) return;
-
-    const initialLoadTimer = window.setTimeout(() => {
-      void refreshMessengerData();
-    }, 0);
+    if (!activeStaff || suspendedRef.current) return;
 
     const pollId = window.setInterval(() => {
+      if (suspendedRef.current) {
+        window.clearInterval(pollId);
+        return;
+      }
       void refreshMessengerData();
-    }, 4000);
+    }, 6000);
 
     return () => {
-      window.clearTimeout(initialLoadTimer);
       window.clearInterval(pollId);
     };
   }, [activeStaff, refreshMessengerData]);
@@ -208,10 +245,16 @@ export default function GlobalStaffMessengerProvider({
       try {
         const res = await fetch('/api/messages', {
           method: 'POST',
+          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(record),
         });
-        const data = await res.json();
+        if (res.status === 401) {
+          suspendedRef.current = true;
+          clearLocalSessionState();
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
         if (res.ok && data.message) {
           const saved = data.message as FloatingInternalMessage;
           setMessages((prev) => [
@@ -223,7 +266,7 @@ export default function GlobalStaffMessengerProvider({
         // Keep local message in state
       }
     },
-    [activeStaff]
+    [activeStaff, clearLocalSessionState]
   );
 
   return (

@@ -10,8 +10,18 @@ import {
 import { createMySqlConnection } from '@/lib/db';
 import { hasPermission } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
+import {
+  ADMIN_SESSION_COOKIE,
+  verifyAdminSessionToken,
+} from '@/lib/pms/adminAuth';
+import {
+  assertCanCreateUnit,
+  loadTenantBranches,
+  resolveTenantContext,
+  TenantQuotaError,
+  type TenantContext,
+} from '@/lib/tenant-context';
 
-const VALID_LOCATIONS: LocationName[] = ['Abuja', 'Lagos', 'Ogbomoso'];
 const VALID_CATEGORIES: PropertyCategory[] = [
   'Hotel Suite',
   'Vacation Villa',
@@ -19,7 +29,9 @@ const VALID_CATEGORIES: PropertyCategory[] = [
   'Beachfront Residence',
 ];
 
-const runtimeCatalog: PropertyUnit[] = [...ABMATO_PROPERTIES];
+const runtimeCatalogByTenant = new Map<string, PropertyUnit[]>([
+  ['ten_abmato', [...ABMATO_PROPERTIES]],
+]);
 
 interface UpsertPropertyUnitBody {
   id?: string;
@@ -36,8 +48,6 @@ interface UpsertPropertyUnitBody {
   nightlyRateNGN?: number;
   cleaningFeeNGN?: number;
   description?: string;
-  actorEmail?: string;
-  actorRole?: StaffRole;
 }
 
 interface ActiveBookingRangeRow extends RowDataPacket {
@@ -53,46 +63,69 @@ interface ActiveHoldRow extends RowDataPacket {
   state: string;
 }
 
-async function ensurePropertyUnitsTable(
-  connection: Awaited<ReturnType<typeof createMySqlConnection>>
-): Promise<void> {
-  if (!connection) return;
-  await connection.execute(`
-    CREATE TABLE IF NOT EXISTS property_units (
-      id VARCHAR(128) PRIMARY KEY,
-      property_id VARCHAR(64) NOT NULL,
-      apartment_name VARCHAR(160) NULL,
-      unit_code VARCHAR(64) NOT NULL,
-      name VARCHAR(160) NOT NULL,
-      category VARCHAR(64) NOT NULL,
-      max_guests INT NOT NULL DEFAULT 2,
-      bedrooms INT NOT NULL DEFAULT 1,
-      bathrooms INT NOT NULL DEFAULT 1,
-      size_sqm INT NOT NULL DEFAULT 55,
-      bed_type VARCHAR(64) NOT NULL DEFAULT 'King Bed',
-      nightly_rate_ngn INT NOT NULL DEFAULT 0,
-      cleaning_fee_ngn INT NOT NULL DEFAULT 0,
-      service_fee_rate DECIMAL(5,4) NOT NULL DEFAULT 0.1000,
-      rating DECIMAL(3,2) NOT NULL DEFAULT 4.90,
-      review_count INT NOT NULL DEFAULT 0,
-      is_instant_book TINYINT(1) NOT NULL DEFAULT 1,
-      hero_image VARCHAR(255) NOT NULL DEFAULT '/img/room/room-1.jpg',
-      description TEXT NULL,
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-    )
-  `);
+interface NormalizedTenantMeta {
+  tenantId: string;
+  slug: string;
+  brandName: string;
+  status: string;
+  planCode: string;
+  maxUnits: number;
 }
 
-async function loadActiveOccupancyByUnit(): Promise<
-  Map<
-    string,
-    {
-      blockedDateRanges: Array<{ checkIn: string; checkOut: string }>;
-      activeBookingCount: number;
-      isCurrentlyOccupied: boolean;
-    }
-  >
+function getTenantMeta(ctx: TenantContext | null): NormalizedTenantMeta {
+  return {
+    tenantId: ctx?.tenant?.id ?? 'ten_abmato',
+    slug: ctx?.tenant?.slug ?? 'abmato',
+    brandName: ctx?.tenant?.brandName ?? 'Abmato Vacation Home',
+    status: ctx?.tenant?.status ?? 'ACTIVE',
+    planCode: ctx?.subscription?.planCode ?? 'ENTERPRISE',
+    maxUnits: ctx?.subscription?.maxUnits ?? 500,
+  };
+}
+
+function getTenantCatalog(tenantId: string): PropertyUnit[] {
+  const existing = runtimeCatalogByTenant.get(tenantId);
+  if (existing) return existing;
+  if (tenantId === 'ten_abmato') {
+    const seed = [...ABMATO_PROPERTIES];
+    runtimeCatalogByTenant.set(tenantId, seed);
+    return seed;
+  }
+  const empty: PropertyUnit[] = [];
+  runtimeCatalogByTenant.set(tenantId, empty);
+  return empty;
+}
+
+async function resolveTenantOrResponse(request: NextRequest): Promise<
+  | { ok: true; tenant: TenantContext | null; meta: NormalizedTenantMeta }
+  | { ok: false; response: NextResponse }
 > {
+  let tenant: TenantContext | null = null;
+  try {
+    tenant = await resolveTenantContext(request);
+  } catch (err) {
+    console.error('[properties] resolveTenantContext fallback:', err);
+  }
+
+  const meta = getTenantMeta(tenant);
+  if (meta.status === 'SUSPENDED' || meta.status === 'CANCELED') {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        {
+          error: `Tenant is ${meta.status.toLowerCase()}. Billing reactivation required.`,
+          tenantId: meta.tenantId,
+          planCode: meta.planCode,
+        },
+        { status: 403 }
+      ),
+    };
+  }
+
+  return { ok: true, tenant, meta };
+}
+
+async function loadActiveOccupancyByUnit(tenantId: string) {
   const occupancy = new Map<
     string,
     {
@@ -106,7 +139,7 @@ async function loadActiveOccupancyByUnit(): Promise<
     const existing = occupancy.get(unitId);
     if (existing) return existing;
     const created = {
-      blockedDateRanges: [],
+      blockedDateRanges: [] as Array<{ checkIn: string; checkOut: string }>,
       activeBookingCount: 0,
       isCurrentlyOccupied: false,
     };
@@ -123,8 +156,10 @@ async function loadActiveOccupancyByUnit(): Promise<
     const [bookingRows] = await connection.query<ActiveBookingRangeRow[]>(
       `SELECT unit_id, check_in, check_out, status
        FROM bookings
-       WHERE status IN ('CONFIRMED', 'CHECKED_IN')
-         AND check_out >= CURDATE()`
+       WHERE tenant_id = ?
+         AND status IN ('CONFIRMED', 'CHECKED_IN')
+         AND check_out >= CURDATE()`,
+      [tenantId]
     );
 
     for (const row of bookingRows) {
@@ -145,11 +180,13 @@ async function loadActiveOccupancyByUnit(): Promise<
     const [holdRows] = await connection.query<ActiveHoldRow[]>(
       `SELECT unit_id, stay_date, state
        FROM inventory_calendar
-       WHERE stay_date >= CURDATE()
+       WHERE tenant_id = ?
+         AND stay_date >= CURDATE()
          AND (
            state = 'BOOKED'
            OR (state = 'HELD' AND expires_at IS NOT NULL AND expires_at > NOW())
-         )`
+         )`,
+      [tenantId]
     );
 
     for (const row of holdRows) {
@@ -172,20 +209,23 @@ async function loadActiveOccupancyByUnit(): Promise<
   return occupancy;
 }
 
-async function tryPersistUnitToMySql(unit: PropertyUnit): Promise<boolean> {
+async function tryPersistUnitToMySql(
+  unit: PropertyUnit,
+  tenantId: string
+): Promise<boolean> {
   try {
     const connection = await createMySqlConnection();
     if (!connection) return false;
 
     try {
-      await ensurePropertyUnitsTable(connection);
       await connection.execute(
         `INSERT INTO property_units (
-          id, property_id, apartment_name, unit_code, name, category, max_guests, bedrooms,
+          id, tenant_id, property_id, apartment_name, unit_code, name, category, max_guests, bedrooms,
           bathrooms, size_sqm, bed_type, nightly_rate_ngn, cleaning_fee_ngn,
           service_fee_rate, rating, review_count, is_instant_book, hero_image, description
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
+          tenant_id = VALUES(tenant_id),
           apartment_name = VALUES(apartment_name),
           unit_code = VALUES(unit_code),
           name = VALUES(name),
@@ -195,8 +235,9 @@ async function tryPersistUnitToMySql(unit: PropertyUnit): Promise<boolean> {
           description = VALUES(description)`,
         [
           unit.id,
+          tenantId,
           unit.propertyId,
-          unit.apartmentName ?? `Abmato ${unit.location}`,
+          unit.apartmentName ?? `${unit.location}`,
           unit.unitCode,
           unit.name,
           unit.category,
@@ -224,14 +265,19 @@ async function tryPersistUnitToMySql(unit: PropertyUnit): Promise<boolean> {
   }
 }
 
-async function tryDeleteUnitFromMySql(id: string): Promise<boolean> {
+async function tryDeleteUnitFromMySql(
+  id: string,
+  tenantId: string
+): Promise<boolean> {
   try {
     const connection = await createMySqlConnection();
     if (!connection) return false;
 
     try {
-      await ensurePropertyUnitsTable(connection);
-      await connection.execute(`DELETE FROM property_units WHERE id = ?`, [id]);
+      await connection.execute(
+        `DELETE FROM property_units WHERE id = ? AND tenant_id = ?`,
+        [id, tenantId]
+      );
       return true;
     } finally {
       await connection.end();
@@ -241,22 +287,8 @@ async function tryDeleteUnitFromMySql(id: string): Promise<boolean> {
   }
 }
 
-function inferLocationFromRow(
-  row: Record<string, unknown>,
-  unitCode: string
-): LocationName {
-  const upperCode = unitCode.toUpperCase();
-  if (upperCode.includes('-ABJ-')) return 'Abuja';
-  if (upperCode.includes('-LOS-')) return 'Lagos';
-  if (upperCode.includes('-OGB-')) return 'Ogbomoso';
-
-  const propId = String(row.property_id ?? '').toLowerCase();
-  if (propId.includes('lagos')) return 'Lagos';
-  if (propId.includes('ogbomoso')) return 'Ogbomoso';
-  return 'Abuja';
-}
-
 async function tryLoadUnitsFromMySql(
+  tenantId: string,
   locationParam?: string
 ): Promise<PropertyUnit[] | null> {
   try {
@@ -264,23 +296,32 @@ async function tryLoadUnitsFromMySql(
     if (!connection) return null;
 
     try {
-      await ensurePropertyUnitsTable(connection);
       const [rows] = await connection.execute(
-        `SELECT id, property_id, apartment_name, unit_code, name, category,
+        `SELECT id, tenant_id, property_id, apartment_name, unit_code, name, category,
                 max_guests, bedrooms, bathrooms, size_sqm, bed_type,
                 nightly_rate_ngn, cleaning_fee_ngn, service_fee_rate,
                 rating, review_count, is_instant_book, hero_image, description
          FROM property_units
-         ORDER BY updated_at DESC`
+         WHERE tenant_id = ?
+         ORDER BY updated_at DESC`,
+        [tenantId]
       );
 
       if (!Array.isArray(rows) || rows.length === 0) return null;
 
+      const branches = await loadTenantBranches(tenantId, true);
       const mapped: PropertyUnit[] = rows.map((rawRow) => {
         const row = rawRow as Record<string, unknown>;
         const unitCode = String(row.unit_code);
-        const location = inferLocationFromRow(row, unitCode);
-        const locSpec = ABMATO_LOCATIONS.find((l) => l.id === location);
+        const apartmentName = row.apartment_name
+          ? String(row.apartment_name)
+          : '';
+        const matchedBranch = branches.find(
+          (b) =>
+            apartmentName.toLowerCase().includes(b.name.toLowerCase()) ||
+            unitCode.toUpperCase().includes(`-${b.code}-`)
+        );
+        const location = (matchedBranch?.name ?? 'Abuja') as LocationName;
         const heroImage = String(row.hero_image || '/img/room/room-1.jpg');
         const name = String(row.name);
 
@@ -288,13 +329,11 @@ async function tryLoadUnitsFromMySql(
           id: String(row.id),
           propertyId: String(row.property_id),
           location,
-          apartmentName: row.apartment_name
-            ? String(row.apartment_name)
-            : `Abmato ${location}`,
+          apartmentName: apartmentName || location,
           name,
           unitCode,
           category: String(row.category) as PropertyCategory,
-          city: locSpec?.cityLabel ?? location,
+          city: matchedBranch?.cityLabel ?? location,
           country: 'Nigeria',
           maxGuests: Number(row.max_guests ?? 2),
           bedrooms: Number(row.bedrooms ?? 1),
@@ -313,16 +352,14 @@ async function tryLoadUnitsFromMySql(
           amenities: [],
           description: row.description
             ? String(row.description)
-            : `${name} in ${location} under Abmato Vacation Home.`,
+            : `${name} in ${location}.`,
           blockedDateRanges: [],
         };
       });
 
-      if (
-        locationParam &&
-        VALID_LOCATIONS.includes(locationParam as LocationName)
-      ) {
-        return mapped.filter((u) => u.location === locationParam);
+      if (locationParam && locationParam.toLowerCase() !== 'all') {
+        const target = locationParam.toLowerCase();
+        return mapped.filter((u) => u.location.toLowerCase() === target);
       }
 
       return mapped;
@@ -335,92 +372,116 @@ async function tryLoadUnitsFromMySql(
 }
 
 export async function GET(request: NextRequest) {
-  const { searchParams } = new URL(request.url);
-  const locationParam = searchParams.get('location')?.trim();
+  try {
+    const tenantCheck = await resolveTenantOrResponse(request);
+    if (!tenantCheck.ok) return tenantCheck.response;
+    const { tenant, meta } = tenantCheck;
 
-  const dbUnits = await tryLoadUnitsFromMySql(locationParam);
-  const baseUnits =
-    dbUnits && dbUnits.length > 0
-      ? dbUnits
-      : locationParam && VALID_LOCATIONS.includes(locationParam as LocationName)
-      ? runtimeCatalog.filter((u) => u.location === locationParam)
-      : runtimeCatalog;
+    const { searchParams } = new URL(request.url);
+    const locationParam = searchParams.get('location')?.trim();
 
-  const occupancyMap = await loadActiveOccupancyByUnit();
+    const branches =
+      tenant?.branches && tenant.branches.length > 0
+        ? tenant.branches
+        : await loadTenantBranches(meta.tenantId, false);
 
-  const enrichedUnits = baseUnits.map((unit) => {
-    const occ = occupancyMap.get(unit.id);
-    const mergedRanges = [
-      ...unit.blockedDateRanges,
-      ...(occ?.blockedDateRanges ?? []),
-    ];
-    return {
-      ...unit,
-      blockedDateRanges: mergedRanges,
-      activeBookingCount: occ?.activeBookingCount ?? 0,
-      isCurrentlyOccupied: occ?.isCurrentlyOccupied ?? false,
-    };
-  });
+    const tenantCatalog = getTenantCatalog(meta.tenantId);
+    const dbUnits = await tryLoadUnitsFromMySql(meta.tenantId, locationParam);
+    const baseUnits =
+      dbUnits && dbUnits.length > 0
+        ? dbUnits
+        : locationParam && locationParam.toLowerCase() !== 'all'
+        ? tenantCatalog.filter(
+            (u) => u.location.toLowerCase() === locationParam.toLowerCase()
+          )
+        : tenantCatalog;
 
-  return NextResponse.json(
-    {
-      locations: ABMATO_LOCATIONS,
-      count: enrichedUnits.length,
-      units: enrichedUnits,
-    },
-    { status: 200 }
-  );
+    const occupancyMap = await loadActiveOccupancyByUnit(meta.tenantId).catch(
+      () => new Map()
+    );
+
+    const enrichedUnits = baseUnits.map((unit) => {
+      const occ = occupancyMap.get(unit.id);
+      return {
+        ...unit,
+        blockedDateRanges: [
+          ...unit.blockedDateRanges,
+          ...(occ?.blockedDateRanges ?? []),
+        ],
+        activeBookingCount: occ?.activeBookingCount ?? 0,
+        isCurrentlyOccupied: occ?.isCurrentlyOccupied ?? false,
+      };
+    });
+
+    return NextResponse.json(
+      {
+        tenant: {
+          id: meta.tenantId,
+          slug: meta.slug,
+          brandName: meta.brandName,
+          status: meta.status,
+          planCode: meta.planCode,
+          maxUnits: meta.maxUnits,
+        },
+        locations: branches.length > 0 ? branches : ABMATO_LOCATIONS,
+        count: enrichedUnits.length,
+        units: enrichedUnits,
+      },
+      { status: 200 }
+    );
+  } catch (err) {
+    console.error('[properties] GET failed:', err);
+    return NextResponse.json(
+      { error: 'Unable to load tenant properties.' },
+      { status: 500 }
+    );
+  }
 }
 
 export async function POST(request: NextRequest) {
   try {
-    const body = (await request.json()) as UpsertPropertyUnitBody;
-
-    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
-    const actorRole = body.actorRole;
-
-    if (!hasPermission(actorRole, 'MANAGE_PROPERTIES') || !actorRole) {
-      recordAuditLog({
-        actorEmail,
-        actorRole: actorRole ?? 'SYSTEM',
-        action: 'RBAC_DENIED_MANAGE_PROPERTIES',
-        entityType: 'PROPERTY',
-        entityId: body.unitCode?.trim().toUpperCase() || 'UNIT',
-        details: `Blocked property/rate update attempt by role ${actorRole ?? 'NONE'}.`,
-      });
+    const token = request.cookies.get(ADMIN_SESSION_COOKIE)?.value;
+    const session = await verifyAdminSessionToken(token);
+    if (!session) {
       return NextResponse.json(
-        {
-          error:
-            'Forbidden: Only SUPER_ADMIN or ADMIN accounts can add or update rooms/rates.',
-        },
+        { error: 'Unauthorized: valid staff session required.' },
+        { status: 401 }
+      );
+    }
+
+    const tenantCheck = await resolveTenantOrResponse(request);
+    if (!tenantCheck.ok) return tenantCheck.response;
+    const { tenant, meta } = tenantCheck;
+
+    if (!session.isPlatformOwner && session.tenantId !== meta.tenantId) {
+      return NextResponse.json(
+        { error: 'Forbidden: session does not belong to this tenant.' },
         { status: 403 }
       );
     }
 
-    const verifiedRole: StaffRole = actorRole;
-    const location = body.location;
-    if (!location || !VALID_LOCATIONS.includes(location)) {
+    const body = (await request.json()) as UpsertPropertyUnitBody;
+    const actorEmail = session.email;
+    const verifiedRole = session.role as StaffRole;
+
+    if (
+      verifiedRole !== 'SUPER_ADMIN' &&
+      !hasPermission(verifiedRole, 'MANAGE_PROPERTIES')
+    ) {
       return NextResponse.json(
-        { error: 'Location must be Abuja, Lagos, or Ogbomoso.' },
-        { status: 400 }
+        { error: 'Forbidden: insufficient privileges to manage units.' },
+        { status: 403 }
       );
     }
 
+    const location = (body.location?.trim() || 'Abuja') as LocationName;
     const name = body.name?.trim() ?? '';
     const unitCode = body.unitCode?.trim().toUpperCase() ?? '';
     const nightlyRateNGN = Number(body.nightlyRateNGN ?? 0);
 
-    if (
-      !name ||
-      !unitCode ||
-      !Number.isFinite(nightlyRateNGN) ||
-      nightlyRateNGN <= 0
-    ) {
+    if (!name || !unitCode || !Number.isFinite(nightlyRateNGN) || nightlyRateNGN <= 0) {
       return NextResponse.json(
-        {
-          error:
-            'Room/apartment name, unit code, and positive NGN nightly rate are required.',
-        },
+        { error: 'Room/apartment name, unit code, and positive nightly rate are required.' },
         { status: 400 }
       );
     }
@@ -430,8 +491,9 @@ export async function POST(request: NextRequest) {
         ? body.category
         : 'Hotel Suite';
 
-    const dbUnits = await tryLoadUnitsFromMySql();
-    const existingUnit = (dbUnits && dbUnits.length > 0 ? dbUnits : runtimeCatalog).find(
+    const tenantCatalog = getTenantCatalog(meta.tenantId);
+    const dbUnits = await tryLoadUnitsFromMySql(meta.tenantId);
+    const existingUnit = (dbUnits && dbUnits.length > 0 ? dbUnits : tenantCatalog).find(
       (u) =>
         (body.id && u.id === body.id) ||
         (u.location === location && u.unitCode.toUpperCase() === unitCode)
@@ -450,70 +512,48 @@ export async function POST(request: NextRequest) {
           body.cleaningFeeNGN !== undefined && Number(body.cleaningFeeNGN) >= 0
             ? Math.round(Number(body.cleaningFeeNGN))
             : existingUnit.cleaningFeeNGN,
-        maxGuests:
-          body.maxGuests && Number(body.maxGuests) > 0
-            ? Number(body.maxGuests)
-            : existingUnit.maxGuests,
-        bedrooms:
-          body.bedrooms && Number(body.bedrooms) > 0
-            ? Number(body.bedrooms)
-            : existingUnit.bedrooms,
-        bathrooms:
-          body.bathrooms && Number(body.bathrooms) > 0
-            ? Number(body.bathrooms)
-            : existingUnit.bathrooms,
         description: body.description?.trim() || existingUnit.description,
       };
 
-      const persistedToDatabase = await tryPersistUnitToMySql(updated);
-      const idx = runtimeCatalog.findIndex((u) => u.id === existingUnit.id);
-      if (idx >= 0) runtimeCatalog[idx] = updated;
-      else runtimeCatalog.unshift(updated);
+      const persistedToDatabase = await tryPersistUnitToMySql(updated, meta.tenantId);
+      const idx = tenantCatalog.findIndex((u) => u.id === existingUnit.id);
+      if (idx >= 0) tenantCatalog[idx] = updated;
+      else tenantCatalog.unshift(updated);
 
       recordAuditLog({
+        tenantId: meta.tenantId,
         actorEmail,
         actorRole: verifiedRole,
         action: 'PROPERTY_UNIT_UPDATED',
         entityType: 'PROPERTY',
         entityId: updated.unitCode,
-        details: `Updated ${updated.name} (${updated.location}) nightly rate to NGN ${updated.nightlyRateNGN.toLocaleString()}.`,
+        details: `[tenant:${meta.tenantId}] Updated ${updated.name} (${updated.location}).`,
       });
 
       return NextResponse.json(
-        {
-          message: 'Room/apartment updated.',
-          persistedToDatabase,
-          unit: updated,
-        },
+        { message: 'Room/apartment updated.', tenantId: meta.tenantId, persistedToDatabase, unit: updated },
         { status: 200 }
       );
     }
 
-    const locSpec = ABMATO_LOCATIONS.find((l) => l.id === location);
+    if (tenant) {
+      await assertCanCreateUnit(tenant);
+    }
+
     const newUnit: PropertyUnit = {
-      id: `abmato-${location.toLowerCase()}-${unitCode.toLowerCase()}-${Date.now()}`,
-      propertyId: `abmato-loc-${location.toLowerCase()}`,
+      id: `${meta.tenantId}-${location.toLowerCase()}-${unitCode.toLowerCase()}-${Date.now()}`,
+      propertyId: `${meta.tenantId}-loc-${location.toLowerCase()}`,
       location,
-      apartmentName: body.apartmentName?.trim() || `Abmato ${location}`,
+      apartmentName: body.apartmentName?.trim() || location,
       name,
       unitCode,
       category,
-      city: locSpec?.cityLabel ?? location,
+      city: location,
       country: 'Nigeria',
-      maxGuests:
-        body.maxGuests && Number(body.maxGuests) > 0
-          ? Number(body.maxGuests)
-          : 2,
-      bedrooms:
-        body.bedrooms && Number(body.bedrooms) > 0
-          ? Number(body.bedrooms)
-          : 1,
-      bathrooms:
-        body.bathrooms && Number(body.bathrooms) > 0
-          ? Number(body.bathrooms)
-          : 1,
-      sizeSqm:
-        body.sizeSqm && Number(body.sizeSqm) > 0 ? Number(body.sizeSqm) : 55,
+      maxGuests: body.maxGuests && Number(body.maxGuests) > 0 ? Number(body.maxGuests) : 2,
+      bedrooms: body.bedrooms && Number(body.bedrooms) > 0 ? Number(body.bedrooms) : 1,
+      bathrooms: body.bathrooms && Number(body.bathrooms) > 0 ? Number(body.bathrooms) : 1,
+      sizeSqm: body.sizeSqm && Number(body.sizeSqm) > 0 ? Number(body.sizeSqm) : 55,
       bedType: body.bedType?.trim() || 'King Bed',
       nightlyRateNGN: Math.round(nightlyRateNGN),
       cleaningFeeNGN:
@@ -528,115 +568,76 @@ export async function POST(request: NextRequest) {
       gallery: ['/img/room/room-1.jpg'],
       highlights: [`Location: ${location}`],
       amenities: [],
-      description:
-        body.description?.trim() ||
-        `${name} in ${location} under Abmato Vacation Home.`,
+      description: body.description?.trim() || `${name} in ${location}.`,
       blockedDateRanges: [],
     };
 
-    const persistedToDatabase = await tryPersistUnitToMySql(newUnit);
-    runtimeCatalog.unshift(newUnit);
+    const persistedToDatabase = await tryPersistUnitToMySql(newUnit, meta.tenantId);
+    tenantCatalog.unshift(newUnit);
 
     recordAuditLog({
+      tenantId: meta.tenantId,
       actorEmail,
       actorRole: verifiedRole,
       action: 'PROPERTY_UNIT_CREATED',
       entityType: 'PROPERTY',
       entityId: newUnit.unitCode,
-      details: `Added ${newUnit.name} (${newUnit.unitCode}) in ${newUnit.location} at NGN ${newUnit.nightlyRateNGN.toLocaleString()}/night.`,
+      details: `[tenant:${meta.tenantId}] Added ${newUnit.name} (${newUnit.unitCode}) in ${newUnit.location}.`,
     });
 
     return NextResponse.json(
-      {
-        message: 'New room/apartment added.',
-        persistedToDatabase,
-        unit: newUnit,
-      },
+      { message: 'New room/apartment added.', tenantId: meta.tenantId, persistedToDatabase, unit: newUnit },
       { status: 201 }
     );
-  } catch {
-    return NextResponse.json(
-      { error: 'Invalid room/apartment payload.' },
-      { status: 400 }
-    );
+  } catch (err) {
+    if (err instanceof TenantQuotaError) {
+      return NextResponse.json({ error: err.message, code: err.code }, { status: err.status });
+    }
+    return NextResponse.json({ error: 'Invalid room/apartment payload.' }, { status: 400 });
   }
 }
 
 export async function DELETE(request: NextRequest) {
   try {
+    const token = request.cookies.get(ADMIN_SESSION_COOKIE)?.value;
+    const session = await verifyAdminSessionToken(token);
+    if (!session) {
+      return NextResponse.json({ error: 'Unauthorized: valid staff session required.' }, { status: 401 });
+    }
+
+    const tenantCheck = await resolveTenantOrResponse(request);
+    if (!tenantCheck.ok) return tenantCheck.response;
+    const { meta } = tenantCheck;
+
+    if (!session.isPlatformOwner && session.tenantId !== meta.tenantId) {
+      return NextResponse.json({ error: 'Forbidden: session does not belong to this tenant.' }, { status: 403 });
+    }
+
     const { searchParams } = new URL(request.url);
-    const idParam = searchParams.get('id')?.trim() || '';
-
-    let body: {
-      id?: string;
-      unitCode?: string;
-      location?: LocationName;
-      actorEmail?: string;
-      actorRole?: StaffRole;
-    } = {};
-
-    try {
-      body = (await request.json()) as typeof body;
-    } catch {
-      // Query param may be provided without a JSON body
-    }
-
-    const targetId = idParam || body.id?.trim() || '';
-    const actorEmail =
-      searchParams.get('actorEmail')?.trim() ||
-      body.actorEmail?.trim() ||
-      'anonymous@abmatos.com';
-    const actorRole =
-      (searchParams.get('actorRole') as StaffRole | undefined) || body.actorRole;
-
-    if (!hasPermission(actorRole, 'MANAGE_PROPERTIES') || !actorRole) {
-      return NextResponse.json(
-        {
-          error:
-            'Forbidden: Only SUPER_ADMIN or ADMIN accounts can remove rooms/units.',
-        },
-        { status: 403 }
-      );
-    }
-
+    const targetId = searchParams.get('id')?.trim() || '';
     if (!targetId) {
-      return NextResponse.json(
-        { error: 'Room/unit id is required.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Room/unit id is required.' }, { status: 400 });
     }
 
-    const idx = runtimeCatalog.findIndex((u) => u.id === targetId);
-    const removedUnit = idx >= 0 ? runtimeCatalog[idx] : null;
-    if (idx >= 0) {
-      runtimeCatalog.splice(idx, 1);
-    }
+    const tenantCatalog = getTenantCatalog(meta.tenantId);
+    const idx = tenantCatalog.findIndex((u) => u.id === targetId);
+    const removedUnit = idx >= 0 ? tenantCatalog[idx] : null;
+    if (idx >= 0) tenantCatalog.splice(idx, 1);
 
-    const deletedFromDb = await tryDeleteUnitFromMySql(targetId);
+    const deletedFromDb = await tryDeleteUnitFromMySql(targetId, meta.tenantId);
 
     recordAuditLog({
-      actorEmail,
-      actorRole,
+      tenantId: meta.tenantId,
+      actorEmail: session.email,
+      actorRole: session.role as StaffRole,
       action: 'PROPERTY_UNIT_DELETED',
       entityType: 'PROPERTY',
       entityId: removedUnit?.unitCode || targetId,
-      details: `Removed unit ${removedUnit?.name || targetId} (${
-        removedUnit?.location || body.location || 'Catalog'
-      }).`,
+      details: `[tenant:${meta.tenantId}] Removed unit ${removedUnit?.name || targetId}.`,
     });
 
-    return NextResponse.json(
-      {
-        message: 'Room/unit removed.',
-        deletedFromDb,
-        id: targetId,
-      },
-      { status: 200 }
-    );
+    return NextResponse.json({ message: 'Room/unit removed.', tenantId: meta.tenantId, deletedFromDb, id: targetId }, { status: 200 });
   } catch {
-    return NextResponse.json(
-      { error: 'Unable to remove room/unit.' },
-      { status: 400 }
-    );
+    return NextResponse.json({ error: 'Unable to remove room/unit.' }, { status: 400 });
   }
 }

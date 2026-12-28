@@ -5,6 +5,11 @@ import { CurrencyCode, StaffRole } from '@/types/booking';
 import { createMySqlConnection, getMySqlPool } from '@/lib/db';
 import { hasPermission } from '@/lib/rbac';
 import { recordAuditLog } from '@/app/api/audit-logs/route';
+import {
+  ADMIN_SESSION_COOKIE,
+  verifyAdminSessionToken,
+} from '@/lib/pms/adminAuth';
+import { resolveTenantContext } from '@/lib/tenant-context';
 
 export interface CurrencyRateConfig {
   NGN: number;
@@ -14,7 +19,6 @@ export interface CurrencyRateConfig {
   updatedAt: string;
 }
 
-// Default rates relative to 1 NGN (NGN is base currency = 1)
 const DEFAULT_RATES: CurrencyRateConfig = {
   NGN: 1,
   USD: 1 / 1600,
@@ -30,11 +34,10 @@ interface UpdateRatesBody {
   ngnPerUsd?: number;
   ngnPerEur?: number;
   ngnPerGbp?: number;
-  actorEmail?: string;
-  actorRole?: StaffRole;
 }
 
 async function tryPersistRatesToMySql(
+  tenantId: string,
   rates: CurrencyRateConfig
 ): Promise<boolean> {
   const pool = getMySqlPool();
@@ -64,12 +67,12 @@ async function tryPersistRatesToMySql(
 
     for (const row of entries) {
       await exec.execute(
-        `INSERT INTO currency_rates (currency_code, rate_from_ngn, ngn_per_unit)
-         VALUES (?, ?, ?)
+        `INSERT INTO currency_rates (tenant_id, currency_code, rate_from_ngn, ngn_per_unit)
+         VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
            rate_from_ngn = VALUES(rate_from_ngn),
            ngn_per_unit = VALUES(ngn_per_unit)`,
-        [row.code, row.rateFromNgn, row.ngnPerUnit]
+        [tenantId, row.code, row.rateFromNgn, row.ngnPerUnit]
       );
     }
   };
@@ -93,15 +96,18 @@ async function tryPersistRatesToMySql(
   }
 }
 
-async function tryLoadRatesFromMySql(): Promise<CurrencyRateConfig | null> {
+async function tryLoadRatesFromMySql(
+  tenantId: string
+): Promise<CurrencyRateConfig | null> {
   const sql = `SELECT currency_code, rate_from_ngn, updated_at
-               FROM currency_rates`;
+               FROM currency_rates
+               WHERE tenant_id = ?`;
 
   let rows: RowDataPacket[] | null = null;
   const pool = getMySqlPool();
   if (pool) {
     try {
-      const [res] = await pool.query<RowDataPacket[]>(sql);
+      const [res] = await pool.query<RowDataPacket[]>(sql, [tenantId]);
       rows = res;
     } catch (err) {
       console.error('[api/currencies] pool query failed:', err);
@@ -111,7 +117,7 @@ async function tryLoadRatesFromMySql(): Promise<CurrencyRateConfig | null> {
     const connection = await createMySqlConnection();
     if (!connection) return null;
     try {
-      const [res] = await connection.execute<RowDataPacket[]>(sql);
+      const [res] = await connection.execute<RowDataPacket[]>(sql, [tenantId]);
       rows = res;
     } catch (err) {
       console.error('[api/currencies] connection execute failed:', err);
@@ -154,12 +160,16 @@ async function tryLoadRatesFromMySql(): Promise<CurrencyRateConfig | null> {
   return next;
 }
 
-export async function GET() {
-  const dbRates = await tryLoadRatesFromMySql();
+export async function GET(request: NextRequest) {
+  const ctx = await resolveTenantContext(request);
+  const tenantId = ctx?.tenant.id ?? 'ten_abmato';
+
+  const dbRates = await tryLoadRatesFromMySql(tenantId);
   const rates = dbRates ?? DEFAULT_RATES;
 
   return NextResponse.json(
     {
+      tenantId,
       baseCurrency: 'NGN' as CurrencyCode,
       rates,
       persistedToDatabase: dbRates !== null,
@@ -170,19 +180,27 @@ export async function GET() {
 
 export async function PATCH(request: NextRequest) {
   try {
+    const token = request.cookies.get(ADMIN_SESSION_COOKIE)?.value;
+    const session = await verifyAdminSessionToken(token);
+    if (!session) {
+      return NextResponse.json(
+        { error: 'Unauthorized: valid staff session required.' },
+        { status: 401 }
+      );
+    }
+
     const body = (await request.json()) as UpdateRatesBody;
+    const actorEmail = session.email;
+    const verifiedRole = session.role as StaffRole;
 
-    const actorEmail = body.actorEmail?.trim() || 'anonymous@abmatos.com';
-    const actorRole = body.actorRole;
-
-    if (!hasPermission(actorRole, 'MANAGE_FX_RATES') || !actorRole) {
+    if (!hasPermission(verifiedRole, 'MANAGE_FX_RATES')) {
       recordAuditLog({
         actorEmail,
-        actorRole: actorRole ?? 'SYSTEM',
+        actorRole: verifiedRole,
         action: 'RBAC_DENIED_FX_RATES',
         entityType: 'PROPERTY',
         entityId: 'FX-RATES',
-        details: `Blocked FX rate update attempt by role ${actorRole ?? 'NONE'}.`,
+        details: `Blocked FX rate update attempt by role ${verifiedRole}.`,
       });
       return NextResponse.json(
         {
@@ -193,8 +211,11 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    const verifiedRole: StaffRole = actorRole;
-    const currentRates = (await tryLoadRatesFromMySql()) ?? DEFAULT_RATES;
+    const ctx = await resolveTenantContext(request);
+    const tenantId = ctx?.tenant.id ?? 'ten_abmato';
+
+    const currentRates =
+      (await tryLoadRatesFromMySql(tenantId)) ?? DEFAULT_RATES;
 
     const nextUsd =
       body.usdPerNgn && body.usdPerNgn > 0
@@ -225,8 +246,12 @@ export async function PATCH(request: NextRequest) {
       updatedAt: new Date().toISOString(),
     };
 
-    const persistedToDatabase = await tryPersistRatesToMySql(updatedRates);
-    const persistedRates = (await tryLoadRatesFromMySql()) ?? updatedRates;
+    const persistedToDatabase = await tryPersistRatesToMySql(
+      tenantId,
+      updatedRates
+    );
+    const persistedRates =
+      (await tryLoadRatesFromMySql(tenantId)) ?? updatedRates;
 
     recordAuditLog({
       actorEmail,
@@ -234,12 +259,13 @@ export async function PATCH(request: NextRequest) {
       action: 'FX_RATES_UPDATED',
       entityType: 'PROPERTY',
       entityId: 'FX-RATES',
-      details: `Updated FX rates: ₦${Math.round(1 / nextUsd).toLocaleString()}/USD, ₦${Math.round(1 / nextEur).toLocaleString()}/EUR, ₦${Math.round(1 / nextGbp).toLocaleString()}/GBP.`,
+      details: `[tenant:${tenantId}] Updated FX rates: ₦${Math.round(1 / nextUsd).toLocaleString()}/USD, ₦${Math.round(1 / nextEur).toLocaleString()}/EUR, ₦${Math.round(1 / nextGbp).toLocaleString()}/GBP.`,
     });
 
     return NextResponse.json(
       {
         message: 'Exchange rates updated.',
+        tenantId,
         persistedToDatabase,
         rates: persistedRates,
       },

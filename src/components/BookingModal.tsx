@@ -129,7 +129,7 @@ export default function BookingModal({
   const [checkIn, setCheckIn] = useState(initialCheckIn);
   const [checkOut, setCheckOut] = useState(initialCheckOut);
   const [guests, setGuests] = useState(initialGuests);
-  const [gateway, setGateway] = useState<PaymentGateway>(DEFAULT_GATEWAY);
+  const gateway: PaymentGateway = DEFAULT_GATEWAY;
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -165,13 +165,6 @@ export default function BookingModal({
   const [confirmedRecord, setConfirmedRecord] = useState<BookingRecord | null>(
     null
   );
-
-  useEffect(() => {
-    if (!unit) return;
-    setGateway(DEFAULT_GATEWAY);
-    setFormError(null);
-    setConfirmedRecord(null);
-  }, [unit]);
 
   useEffect(() => {
     if (!isDragging) return;
@@ -346,7 +339,6 @@ export default function BookingModal({
 
     try {
       const selectedGateway: PaymentGateway = DEFAULT_GATEWAY;
-      setGateway(selectedGateway);
 
       const guestInfo: GuestInfo = {
         fullName: cleanName,
@@ -510,7 +502,10 @@ export default function BookingModal({
             <div className="flex justify-end">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={() => {
+                  setConfirmedRecord(null);
+                  onClose();
+                }}
                 className="bg-[#dfa974] hover:bg-[#c9925c] text-white font-semibold text-xs uppercase tracking-widest px-6 py-3 rounded transition"
               >
                 Done

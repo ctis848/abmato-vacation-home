@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { recordPaymentLog } from '@/app/api/payments/log/route';
 import { settleFlutterwavePaymentInMySql } from '@/lib/pms/settleFlutterwavePayment';
+import { resolveTenantContext } from '@/lib/tenant-context';
 
 const FLUTTERWAVE_TIMEOUT_MS = 15_000;
 const MAX_PAYLOAD_BYTES = 256_000;
@@ -26,6 +27,8 @@ interface FlutterwaveWebhookPayload {
       displayCurrency?: string | null;
       chargedAmount?: number | null;
       location?: string | null;
+      tenantSlug?: string | null;
+      tenantId?: string | null;
     } | null;
   };
 }
@@ -155,6 +158,17 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const tenantContext = await resolveTenantContext(request).catch(() => null);
+  const rawTenant = tenantContext as unknown as {
+    tenantId?: string;
+    tenant?: { id?: string };
+  } | null;
+  const resolvedTenantId =
+    rawTenant?.tenant?.id ??
+    rawTenant?.tenantId ??
+    txData?.meta?.tenantId ??
+    null;
+
   const transactionId =
     txData?.id !== undefined && txData?.id !== null
       ? String(txData.id).trim()
@@ -202,7 +216,6 @@ export async function POST(request: NextRequest) {
     currency ||
     'NGN'
   ).toUpperCase();
-  const chargedAmount = Number(txData?.meta?.chargedAmount ?? amountNgn);
 
   const isSuccess = settledStatus === 'successful';
   const isFailed = settledStatus === 'failed' || settledStatus === 'cancelled';
@@ -228,7 +241,12 @@ export async function POST(request: NextRequest) {
       recordedAt: new Date().toISOString(),
     });
     return NextResponse.json(
-      { received: true, ignored: true, status: settledStatus || 'pending' },
+      {
+        received: true,
+        ignored: true,
+        tenantId: resolvedTenantId,
+        status: settledStatus || 'pending',
+      },
       { status: 200 }
     );
   }
@@ -241,7 +259,8 @@ export async function POST(request: NextRequest) {
   }
 
   const gatewayStatus = isSuccess ? 'SUCCESS' : 'FAILED';
-  const providerRef = verification.flwRef ?? txData?.flw_ref ?? transactionId ?? txRef;
+  const providerRef =
+    verification.flwRef ?? txData?.flw_ref ?? transactionId ?? txRef;
 
   try {
     const settlement = await settleFlutterwavePaymentInMySql({
@@ -261,7 +280,8 @@ export async function POST(request: NextRequest) {
     recordPaymentLog({
       id: `PAYLOG-${crypto.randomUUID()}`,
       paymentReference: txRef,
-      bookingReference: settlement.bookingReference ?? txData?.meta?.bookingReference ?? null,
+      bookingReference:
+        settlement.bookingReference ?? txData?.meta?.bookingReference ?? null,
       source: 'WEBHOOK',
       gateway: 'Flutterwave',
       channel: verification.paymentType ?? txData?.payment_type ?? null,
@@ -280,6 +300,7 @@ export async function POST(request: NextRequest) {
           received: true,
           verified: true,
           persisted: false,
+          tenantId: resolvedTenantId,
           txRef,
           bookingReference: settlement.bookingReference,
           status: settlement.bookingStatus ?? 'PENDING_PAYMENT',
@@ -296,9 +317,12 @@ export async function POST(request: NextRequest) {
         persisted: settlement.settled || settlement.alreadySettled,
         alreadySettled: settlement.alreadySettled,
         ledgerInserted: settlement.ledgerInserted,
+        tenantId: resolvedTenantId,
         txRef,
         bookingReference: settlement.bookingReference,
-        status: settlement.bookingStatus ?? (isSuccess ? 'CONFIRMED' : 'PENDING_PAYMENT'),
+        status:
+          settlement.bookingStatus ??
+          (isSuccess ? 'CONFIRMED' : 'PENDING_PAYMENT'),
       },
       { status: 200 }
     );

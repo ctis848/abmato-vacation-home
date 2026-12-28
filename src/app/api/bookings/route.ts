@@ -11,6 +11,10 @@ import {
 } from '@/lib/pricing';
 import { recordPaymentLog } from '@/app/api/payments/log/route';
 import {
+  ADMIN_SESSION_COOKIE,
+  verifyAdminSessionToken,
+} from '@/lib/pms/adminAuth';
+import {
   BookingRecord,
   BookingStatus,
   CurrencyCode,
@@ -248,8 +252,7 @@ async function getMergedBookings(): Promise<{
       byRef.set(key, {
         ...existing,
         status: pickHigherStatus(existing.status, b.status),
-        paymentReference:
-          existing.paymentReference || b.paymentReference,
+        paymentReference: existing.paymentReference || b.paymentReference,
       });
     }
   }
@@ -264,7 +267,42 @@ export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const reference = searchParams.get('reference')?.trim();
   const email = searchParams.get('email')?.trim();
+
+  const token = request.cookies.get(ADMIN_SESSION_COOKIE)?.value;
+  const session = await verifyAdminSessionToken(token);
+
   const { bookings: allBookings, dbError } = await getMergedBookings();
+
+  // Guest self-service lookup requires matching both reference and email.
+  if (!session) {
+    if (!reference || !email) {
+      return NextResponse.json(
+        { error: 'Unauthorized: staff session required.' },
+        { status: 401 }
+      );
+    }
+
+    const refLower = reference.toLowerCase();
+    const emailLower = email.toLowerCase();
+    const matches = allBookings.filter(
+      (b) =>
+        b.guest.email.toLowerCase() === emailLower &&
+        (b.bookingReference.toLowerCase() === refLower ||
+          b.paymentReference.toLowerCase() === refLower)
+    );
+
+    if (matches.length === 0) {
+      return NextResponse.json(
+        { error: `No booking found for reference ${reference}.` },
+        { status: 404 }
+      );
+    }
+
+    return NextResponse.json(
+      { booking: matches[0], bookings: matches },
+      { status: 200 }
+    );
+  }
 
   if (reference) {
     const refLower = reference.toLowerCase();
