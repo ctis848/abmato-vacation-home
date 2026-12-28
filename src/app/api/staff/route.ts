@@ -40,6 +40,19 @@ interface StaffUserRow extends RowDataPacket {
   created_at: Date | string;
 }
 
+interface MySqlErrorLike {
+  code?: string;
+  errno?: number;
+  sqlMessage?: string;
+  message?: string;
+}
+
+interface LoadStaffResult {
+  users: StoredStaffUser[] | null;
+  reason?: 'pool_unavailable' | 'query_error' | 'timeout';
+  detail?: string;
+}
+
 const VALID_ROLES: StaffRole[] = [
   'SUPER_ADMIN',
   'ADMIN',
@@ -53,16 +66,22 @@ const VALID_ROLES: StaffRole[] = [
 ];
 
 const STAFF_CACHE_TTL_MS = 10_000;
-const MYSQL_READ_BUDGET_MS = 6_000;
+const MYSQL_READ_BUDGET_MS = 10_000;
 
 const cachedStaffByTenant = new Map<
   string,
   { users: StoredStaffUser[]; expiresAt: number }
 >();
-const inFlightStaffByTenant = new Map<
-  string,
-  Promise<StoredStaffUser[] | null>
->();
+const inFlightStaffByTenant = new Map<string, Promise<LoadStaffResult>>();
+
+function formatMySqlError(err: unknown): string {
+  const e = err as MySqlErrorLike | undefined;
+  const parts = [
+    e?.code ? `[${e.code}]` : '',
+    e?.sqlMessage || e?.message || 'Unknown MySQL error',
+  ].filter(Boolean);
+  return parts.join(' ');
+}
 
 function legacySha256(password: string): string {
   return crypto.createHash('sha256').update(password.trim()).digest('hex');
@@ -150,7 +169,11 @@ async function persistStaffUserToMySql(
 ): Promise<{ ok: boolean; error?: string }> {
   const pool = getMySqlPool();
   if (!pool) {
-    return { ok: false, error: 'Database pool unavailable.' };
+    return {
+      ok: false,
+      error:
+        'Database pool unavailable (check DATABASE_HOST, DATABASE_NAME, DATABASE_USER).',
+    };
   }
 
   const params = [
@@ -179,9 +202,9 @@ async function persistStaffUserToMySql(
     invalidateStaffCache(user.tenantId);
     return { ok: true };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown MySQL error';
-    console.error('[staff] persistStaffUserToMySql failed:', err);
-    return { ok: false, error: message };
+    const formatted = formatMySqlError(err);
+    console.error('[staff] persistStaffUserToMySql failed:', formatted, err);
+    return { ok: false, error: formatted };
   }
 }
 
@@ -200,16 +223,27 @@ async function deleteStaffUserFromMySql(
     invalidateStaffCache(tenantId);
     return (result as { affectedRows?: number })?.affectedRows ?? 0;
   } catch (err) {
-    console.error('[staff] deleteStaffUserFromMySql failed:', err);
+    console.error(
+      '[staff] deleteStaffUserFromMySql failed:',
+      formatMySqlError(err),
+      err
+    );
     return -1;
   }
 }
 
 async function queryStaffUsersFromMySql(
   tenantId: string
-): Promise<StoredStaffUser[] | null> {
+): Promise<LoadStaffResult> {
   const pool = getMySqlPool();
-  if (!pool) return null;
+  if (!pool) {
+    return {
+      users: null,
+      reason: 'pool_unavailable',
+      detail:
+        'getMySqlPool() returned null (missing DATABASE_HOST, DATABASE_NAME, or DATABASE_USER).',
+    };
+  }
 
   try {
     const [rows] = await pool.query<StaffUserRow[]>(
@@ -220,10 +254,14 @@ async function queryStaffUsersFromMySql(
       [tenantId]
     );
     if (!Array.isArray(rows)) {
-      return null;
+      return {
+        users: null,
+        reason: 'query_error',
+        detail: 'MySQL query returned non-array rows.',
+      };
     }
 
-    return rows.map((row) => ({
+    const mapped = rows.map((row) => ({
       id: String(row.id),
       tenantId: String(row.tenant_id ?? tenantId),
       fullName: String(row.full_name),
@@ -237,21 +275,28 @@ async function queryStaffUsersFromMySql(
           ? row.created_at.toISOString()
           : String(row.created_at),
     }));
+
+    return { users: mapped };
   } catch (err) {
-    console.error('[staff] queryStaffUsersFromMySql failed:', err);
-    return cachedStaffByTenant.get(tenantId)?.users ?? null;
+    const detail = formatMySqlError(err);
+    console.error('[staff] queryStaffUsersFromMySql failed:', detail, err);
+    return {
+      users: cachedStaffByTenant.get(tenantId)?.users ?? null,
+      reason: 'query_error',
+      detail,
+    };
   }
 }
 
-async function loadStaffUsersFromMySql(
+async function loadStaffUsersWithDiagnostics(
   tenantId: string,
   forceRefresh = false,
   budgetMs = MYSQL_READ_BUDGET_MS
-): Promise<StoredStaffUser[] | null> {
+): Promise<LoadStaffResult> {
   const now = Date.now();
   const cached = cachedStaffByTenant.get(tenantId);
   if (!forceRefresh && cached && now < cached.expiresAt) {
-    return cached.users;
+    return { users: cached.users };
   }
 
   if (forceRefresh) {
@@ -261,19 +306,29 @@ async function loadStaffUsersFromMySql(
   let inFlight = inFlightStaffByTenant.get(tenantId);
   if (!inFlight) {
     inFlight = queryStaffUsersFromMySql(tenantId)
-      .then((mapped) => {
-        if (mapped) {
+      .then((result) => {
+        if (result.users) {
           cachedStaffByTenant.set(tenantId, {
-            users: mapped,
+            users: result.users,
             expiresAt: Date.now() + STAFF_CACHE_TTL_MS,
           });
-          return mapped;
+          return { users: result.users };
         }
-        return cachedStaffByTenant.get(tenantId)?.users ?? null;
+        const fallback = cachedStaffByTenant.get(tenantId)?.users ?? null;
+        return {
+          users: fallback,
+          reason: result.reason,
+          detail: result.detail,
+        };
       })
       .catch((err) => {
-        console.error('[staff] loadStaffUsersFromMySql failed:', err);
-        return cachedStaffByTenant.get(tenantId)?.users ?? null;
+        const detail = formatMySqlError(err);
+        console.error('[staff] loadStaffUsersFromMySql failed:', detail, err);
+        return {
+          users: cachedStaffByTenant.get(tenantId)?.users ?? null,
+          reason: 'query_error' as const,
+          detail,
+        };
       })
       .finally(() => {
         inFlightStaffByTenant.delete(tenantId);
@@ -285,16 +340,35 @@ async function loadStaffUsersFromMySql(
   try {
     return await Promise.race([
       inFlight,
-      new Promise<StoredStaffUser[] | null>((resolve) => {
-        timer = setTimeout(
-          () => resolve(cachedStaffByTenant.get(tenantId)?.users ?? null),
-          budgetMs
-        );
+      new Promise<LoadStaffResult>((resolve) => {
+        timer = setTimeout(() => {
+          const fallback = cachedStaffByTenant.get(tenantId)?.users ?? null;
+          const detail = `MySQL read exceeded ${budgetMs}ms budget.`;
+          console.error('[staff] loadStaffUsersFromMySql timeout:', detail);
+          resolve({
+            users: fallback,
+            reason: 'timeout',
+            detail,
+          });
+        }, budgetMs);
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+async function loadStaffUsersFromMySql(
+  tenantId: string,
+  forceRefresh = false,
+  budgetMs = MYSQL_READ_BUDGET_MS
+): Promise<StoredStaffUser[] | null> {
+  const result = await loadStaffUsersWithDiagnostics(
+    tenantId,
+    forceRefresh,
+    budgetMs
+  );
+  return result.users;
 }
 
 export async function authenticateStaffCredentials(
@@ -440,23 +514,37 @@ export async function POST(request: NextRequest) {
     }
 
     if (!role || !VALID_ROLES.includes(role)) {
-      return NextResponse.json({ error: 'Invalid staff role selected.' }, { status: 400 });
-    }
-
-    if (location !== 'ALL' && !(await isActiveTenantBranch(tenantId, location))) {
       return NextResponse.json(
-        { error: `Location "${location}" is not an active branch for ${tenantId}.` },
+        { error: 'Invalid staff role selected.' },
         { status: 400 }
       );
     }
 
-    const dbUsers = await loadStaffUsersFromMySql(tenantId, true);
-    if (!dbUsers) {
+    if (
+      location !== 'ALL' &&
+      !(await isActiveTenantBranch(tenantId, location))
+    ) {
       return NextResponse.json(
-        { error: 'Database unavailable: cannot create persistent staff user.' },
+        {
+          error: `Location "${location}" is not an active branch for ${tenantId}.`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const loadResult = await loadStaffUsersWithDiagnostics(tenantId, true);
+    if (!loadResult.users) {
+      return NextResponse.json(
+        {
+          error: 'Database unavailable: cannot create persistent staff user.',
+          reason: loadResult.reason ?? 'unknown',
+          detail: loadResult.detail,
+        },
         { status: 503 }
       );
     }
+
+    const dbUsers = loadResult.users;
 
     const existingEmailMatch = dbUsers.find(
       (u) => u.email.toLowerCase() === email
@@ -466,7 +554,8 @@ export async function POST(request: NextRequest) {
         {
           code: 'DUPLICATE_ACCOUNT',
           conflictField: 'email',
-          error: 'A staff account with that email already exists in this tenant.',
+          error:
+            'A staff account with that email already exists in this tenant.',
           existingUser: toPublicStaffUser(existingEmailMatch),
         },
         { status: 409 }
@@ -533,8 +622,11 @@ export async function POST(request: NextRequest) {
       { status: 201 }
     );
   } catch (err) {
-    console.error('[staff] POST failed:', err);
-    return NextResponse.json({ error: 'Invalid staff creation payload.' }, { status: 400 });
+    console.error('[staff] POST failed:', formatMySqlError(err), err);
+    return NextResponse.json(
+      { error: 'Invalid staff creation payload.' },
+      { status: 400 }
+    );
   }
 }
 
@@ -584,14 +676,19 @@ export async function PATCH(request: NextRequest) {
         );
       }
 
-      const dbUsers = await loadStaffUsersFromMySql(tenantId, true);
-      if (!dbUsers) {
+      const loadResult = await loadStaffUsersWithDiagnostics(tenantId, true);
+      if (!loadResult.users) {
         return NextResponse.json(
-          { error: 'Database unavailable: cannot update password.' },
+          {
+            error: 'Database unavailable: cannot update password.',
+            reason: loadResult.reason ?? 'unknown',
+            detail: loadResult.detail,
+          },
           { status: 503 }
         );
       }
 
+      const dbUsers = loadResult.users;
       const index = dbUsers.findIndex(
         (u) => u.email.toLowerCase() === selfEmail && u.isActive
       );
@@ -645,7 +742,10 @@ export async function PATCH(request: NextRequest) {
 
     if (actorRole !== 'SUPER_ADMIN' && !hasPermission(actorRole, 'MANAGE_STAFF')) {
       return NextResponse.json(
-        { error: 'Forbidden: Only SUPER_ADMIN accounts can update staff users.' },
+        {
+          error:
+            'Forbidden: Only SUPER_ADMIN accounts can update staff users.',
+        },
         { status: 403 }
       );
     }
@@ -653,24 +753,35 @@ export async function PATCH(request: NextRequest) {
     const targetId = (body.id || body.userId || '').trim();
     const targetEmail = body.targetEmail?.trim().toLowerCase() ?? '';
     if (!targetId && !targetEmail) {
-      return NextResponse.json({ error: 'Staff ID or email is required.' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'Staff ID or email is required.' },
+        { status: 400 }
+      );
     }
 
-    const dbUsers = await loadStaffUsersFromMySql(tenantId, true);
-    if (!dbUsers) {
+    const loadResult = await loadStaffUsersWithDiagnostics(tenantId, true);
+    if (!loadResult.users) {
       return NextResponse.json(
-        { error: 'Database unavailable: cannot update staff user.' },
+        {
+          error: 'Database unavailable: cannot update staff user.',
+          reason: loadResult.reason ?? 'unknown',
+          detail: loadResult.detail,
+        },
         { status: 503 }
       );
     }
 
+    const dbUsers = loadResult.users;
     const index = dbUsers.findIndex(
       (u) =>
         (targetId && u.id === targetId) ||
         (targetEmail && u.email.toLowerCase() === targetEmail)
     );
     if (index === -1) {
-      return NextResponse.json({ error: 'Staff account not found.' }, { status: 404 });
+      return NextResponse.json(
+        { error: 'Staff account not found.' },
+        { status: 404 }
+      );
     }
 
     const current = dbUsers[index];
@@ -686,7 +797,8 @@ export async function PATCH(request: NextRequest) {
         {
           code: 'DUPLICATE_ACCOUNT',
           conflictField: 'email',
-          error: 'Another staff account already uses that email in this tenant.',
+          error:
+            'Another staff account already uses that email in this tenant.',
           existingUser: toPublicStaffUser(emailTakenUser),
         },
         { status: 409 }
@@ -695,10 +807,17 @@ export async function PATCH(request: NextRequest) {
 
     const nextRole =
       body.role && VALID_ROLES.includes(body.role) ? body.role : current.role;
-    const nextLocation = (body.location ?? current.location) as LocationName | 'ALL';
-    if (nextLocation !== 'ALL' && !(await isActiveTenantBranch(tenantId, nextLocation))) {
+    const nextLocation = (body.location ?? current.location) as
+      | LocationName
+      | 'ALL';
+    if (
+      nextLocation !== 'ALL' &&
+      !(await isActiveTenantBranch(tenantId, nextLocation))
+    ) {
       return NextResponse.json(
-        { error: `Location "${nextLocation}" is not an active branch for ${tenantId}.` },
+        {
+          error: `Location "${nextLocation}" is not an active branch for ${tenantId}.`,
+        },
         { status: 400 }
       );
     }
@@ -725,7 +844,8 @@ export async function PATCH(request: NextRequest) {
       email: nextEmail,
       role: nextRole,
       location: nextLocation,
-      isActive: typeof body.isActive === 'boolean' ? body.isActive : current.isActive,
+      isActive:
+        typeof body.isActive === 'boolean' ? body.isActive : current.isActive,
       passwordHash: nextPasswordHash,
     };
 
@@ -763,8 +883,11 @@ export async function PATCH(request: NextRequest) {
       { status: 200 }
     );
   } catch (err) {
-    console.error('[staff] PATCH failed:', err);
-    return NextResponse.json({ error: 'Invalid staff update payload.' }, { status: 400 });
+    console.error('[staff] PATCH failed:', formatMySqlError(err), err);
+    return NextResponse.json(
+      { error: 'Invalid staff update payload.' },
+      { status: 400 }
+    );
   }
 }
 
@@ -786,7 +909,10 @@ export async function DELETE(request: NextRequest) {
 
     if (actorRole !== 'SUPER_ADMIN' && !hasPermission(actorRole, 'MANAGE_STAFF')) {
       return NextResponse.json(
-        { error: 'Forbidden: Only SUPER_ADMIN accounts can delete staff users.' },
+        {
+          error:
+            'Forbidden: Only SUPER_ADMIN accounts can delete staff users.',
+        },
         { status: 403 }
       );
     }
@@ -801,21 +927,35 @@ export async function DELETE(request: NextRequest) {
     }
 
     if (!targetId) {
-      return NextResponse.json({ error: 'Staff ID is required.' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'Staff ID is required.' },
+        { status: 400 }
+      );
     }
 
-    const dbUsers = await loadStaffUsersFromMySql(tenantId, true);
-    if (!dbUsers) {
+    const loadResult = await loadStaffUsersWithDiagnostics(tenantId, true);
+    if (!loadResult.users) {
       return NextResponse.json(
-        { error: 'Database unavailable: cannot delete staff user.' },
+        {
+          error: 'Database unavailable: cannot delete staff user.',
+          reason: loadResult.reason ?? 'unknown',
+          detail: loadResult.detail,
+        },
         { status: 503 }
       );
     }
 
+    const dbUsers = loadResult.users;
     const targetUser = dbUsers.find((u) => u.id === targetId);
-    if (targetUser && targetUser.email.toLowerCase() === actorEmail.toLowerCase()) {
+    if (
+      targetUser &&
+      targetUser.email.toLowerCase() === actorEmail.toLowerCase()
+    ) {
       return NextResponse.json(
-        { error: 'You cannot delete the currently signed-in Super Admin account.' },
+        {
+          error:
+            'You cannot delete the currently signed-in Super Admin account.',
+        },
         { status: 400 }
       );
     }
@@ -828,7 +968,10 @@ export async function DELETE(request: NextRequest) {
       );
     }
     if (affectedRows === 0) {
-      return NextResponse.json({ error: 'Staff account not found.' }, { status: 404 });
+      return NextResponse.json(
+        { error: 'Staff account not found.' },
+        { status: 404 }
+      );
     }
 
     recordAuditLog({
@@ -841,9 +984,15 @@ export async function DELETE(request: NextRequest) {
       details: `[tenant:${tenantId}] Deleted staff account ${targetUser?.email ?? targetId}.`,
     });
 
-    return NextResponse.json({ tenantId, message: 'Staff user deleted.' }, { status: 200 });
+    return NextResponse.json(
+      { tenantId, message: 'Staff user deleted.' },
+      { status: 200 }
+    );
   } catch (err) {
-    console.error('[staff] DELETE failed:', err);
-    return NextResponse.json({ error: 'Could not delete staff user.' }, { status: 400 });
+    console.error('[staff] DELETE failed:', formatMySqlError(err), err);
+    return NextResponse.json(
+      { error: 'Could not delete staff user.' },
+      { status: 400 }
+    );
   }
 }
