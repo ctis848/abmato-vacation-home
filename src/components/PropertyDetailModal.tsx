@@ -12,15 +12,24 @@ interface PropertyDetailModalProps {
   onProceedToBooking: (unit: PropertyUnit) => void;
 }
 
+function isAbmatoLagosCanadaOrAmerican(unit: PropertyUnit): boolean {
+  const unitMeta = `${unit.id ?? ''} ${unit.propertyId ?? ''} ${unit.apartmentName ?? ''} ${unit.name ?? ''} ${unit.unitCode ?? ''}`.toLowerCase();
+  const isAbmatoTenant =
+    unitMeta.includes('abmato') || unitMeta.startsWith('abm-');
+  const isLagosLocation =
+    String(unit.location ?? '').toLowerCase() === 'lagos' ||
+    String(unit.city ?? '').toLowerCase().includes('lagos') ||
+    unitMeta.includes('los');
+  const isCanadaOrAmerican =
+    unitMeta.includes('canada') || unitMeta.includes('american');
+
+  return isAbmatoTenant && isLagosLocation && isCanadaOrAmerican;
+}
+
 function getEffectiveAmenities(unit: PropertyUnit): string[] {
   const base = Array.isArray(unit.amenities) ? [...unit.amenities] : [];
-  const label = `${unit.name} ${unit.apartmentName ?? ''} ${unit.location}`.toLowerCase();
-  const isLagosCanadaOrAmerican =
-    label.includes('lagos') &&
-    (label.includes('canada') || label.includes('american'));
-
   if (
-    isLagosCanadaOrAmerican &&
+    isAbmatoLagosCanadaOrAmerican(unit) &&
     !base.some((a) => a.toLowerCase().includes('ps5'))
   ) {
     base.push('PS5');
