@@ -20,7 +20,8 @@ import {
   ServiceDepartment,
 } from '@/types/booking';
 
-type CategoryFilter = 'All' | PropertyCategory | 'Single Room';
+type DisplayCategory = PropertyCategory | '2-Bed Apartment';
+type CategoryFilter = 'All' | 'Single Room' | DisplayCategory;
 
 type CatalogUnitWithOccupancy = PropertyUnit & {
   activeBookingCount?: number;
@@ -32,15 +33,34 @@ interface BranchOption {
   code: string;
   name: string;
   cityLabel: string;
+  address?: string;
   website?: string;
 }
+
+const ABUJA_FULL_ADDRESS =
+  'Plot A295, LLala Comfort Crescent, Kuchako Layout, Cadastral Zone L15, along Pegi Road, Kuje Area Council, Abuja.';
+
+const ABUJA_AMENITIES = [
+  'Quiet Home away from Home',
+  'Power backup',
+  'Parking',
+  'Security',
+];
+
+const ABUJA_PERFECT_FOR = [
+  'Business travellers and professionals',
+  'Couples and solo travellers',
+  'Weekend visitors',
+  'Guests attending events in Abuja',
+  'Short-term and extended stays',
+];
 
 const CATEGORIES: CategoryFilter[] = [
   'All',
   'Single Room',
   'Hotel Suite',
   'Vacation Villa',
-  'Penthouse Apartment',
+  '2-Bed Apartment',
   'Beachfront Residence',
 ];
 
@@ -146,20 +166,80 @@ function rangesOverlap(
   return aStart < bEnd && aEnd > bStart;
 }
 
-function ensureLagosPs5Amenity(
+function normalizeCategoryLabel(
+  category: PropertyCategory | string
+): DisplayCategory {
+  if (category === 'Penthouse Apartment' || category === 'Vacation Apartment') {
+    return '2-Bed Apartment';
+  }
+  return category as DisplayCategory;
+}
+
+function isAbmatoUnit(unit: PropertyUnit): boolean {
+  const meta = `${unit.id ?? ''} ${unit.propertyId ?? ''} ${unit.apartmentName ?? ''} ${unit.name ?? ''} ${unit.unitCode ?? ''}`.toLowerCase();
+  return meta.includes('abmato') || meta.startsWith('abm-');
+}
+
+function normalizeCatalogUnit(
   unit: CatalogUnitWithOccupancy
 ): CatalogUnitWithOccupancy {
-  const label = `${unit.name} ${unit.apartmentName ?? ''} ${unit.location}`.toLowerCase();
-  const isLagosCanadaOrAmerican =
+  let nextName = (unit.name ?? '').replace(/\bMinna\b/gi, 'Niger');
+  let nextApartmentName = (unit.apartmentName ?? '').replace(
+    /\bMinna\b/gi,
+    'Niger'
+  );
+  let nextDescription = (unit.description ?? '').replace(
+    /\bMinna\b/gi,
+    'Niger'
+  );
+
+  const normalizedCategory = normalizeCategoryLabel(unit.category);
+  const amenities = Array.isArray(unit.amenities) ? [...unit.amenities] : [];
+
+  if (unit.location === 'Abuja') {
+    const isAbujaApartment =
+      normalizedCategory === '2-Bed Apartment' ||
+      /apartment/i.test(nextName) ||
+      /lagos|port\s*harcourt|gombe|niger|minna/i.test(nextName);
+
+    if (isAbujaApartment) {
+      nextName = nextName.replace(
+        /Abmato Abuja\s*[–-]\s*(Lagos|Port\s*Harcourt|Gombe|Niger)\s*Apartment/i,
+        (_, city: string) =>
+          `Abmato Abuja (Kuje) — 2-Bed Apartment: ${city.trim()} Apartment`
+      );
+      for (const item of ABUJA_AMENITIES) {
+        if (!amenities.some((a) => a.toLowerCase() === item.toLowerCase())) {
+          amenities.push(item);
+        }
+      }
+      if (!nextDescription.includes(ABUJA_FULL_ADDRESS)) {
+        nextDescription = `${nextDescription} Address: ${ABUJA_FULL_ADDRESS}`.trim();
+      }
+    }
+  }
+
+  const label = `${nextName} ${nextApartmentName} ${unit.location}`.toLowerCase();
+  const isAbmatoLagosCanadaOrAmerican =
+    isAbmatoUnit(unit) &&
     label.includes('lagos') &&
     (label.includes('canada') || label.includes('american'));
 
-  if (!isLagosCanadaOrAmerican) return unit;
-  const amenities = Array.isArray(unit.amenities) ? [...unit.amenities] : [];
-  if (!amenities.some((a) => a.toLowerCase().includes('ps5'))) {
+  if (
+    isAbmatoLagosCanadaOrAmerican &&
+    !amenities.some((a) => a.toLowerCase().includes('ps5'))
+  ) {
     amenities.push('PS5');
   }
-  return { ...unit, amenities };
+
+  return {
+    ...unit,
+    name: nextName,
+    apartmentName: nextApartmentName,
+    description: nextDescription,
+    category: normalizedCategory as PropertyCategory,
+    amenities,
+  };
 }
 
 function bookingMatchesUnit(b: BookingRecord, unit: PropertyUnit): boolean {
@@ -318,11 +398,12 @@ export default function HomePage() {
       code: loc.id.slice(0, 3).toUpperCase(),
       name: loc.name,
       cityLabel: loc.cityLabel,
+      address: loc.name === 'Abuja' ? ABUJA_FULL_ADDRESS : undefined,
       website: loc.website,
     }))
   );
   const [catalog, setCatalog] = useState<CatalogUnitWithOccupancy[]>(() =>
-    ABMATO_PROPERTIES.map(ensureLagosPs5Amenity)
+    ABMATO_PROPERTIES.map(normalizeCatalogUnit)
   );
   const [selectedLocation, setSelectedLocation] = useState<
     'All' | LocationName
@@ -401,7 +482,7 @@ export default function HomePage() {
         if (Array.isArray(propData.units) && propData.units.length > 0) {
           setCatalog(
             (propData.units as CatalogUnitWithOccupancy[]).map(
-              ensureLagosPs5Amenity
+              normalizeCatalogUnit
             )
           );
         }
@@ -440,7 +521,7 @@ export default function HomePage() {
           if (Array.isArray(propData.units) && propData.units.length > 0) {
             setCatalog(
               (propData.units as CatalogUnitWithOccupancy[]).map(
-                ensureLagosPs5Amenity
+                normalizeCatalogUnit
               )
             );
           }
@@ -471,6 +552,10 @@ export default function HomePage() {
                   code: String(b.code ?? name.slice(0, 3).toUpperCase()),
                   name,
                   cityLabel: String(b.cityLabel ?? staticMeta?.cityLabel ?? name),
+                  address:
+                    name.toLowerCase() === 'abuja'
+                      ? ABUJA_FULL_ADDRESS
+                      : undefined,
                   website: staticMeta?.website ?? 'www.abmatos.com',
                 };
               }
@@ -1007,7 +1092,9 @@ export default function HomePage() {
       if (selectedCategory !== 'All') {
         if (selectedCategory === 'Single Room') {
           if (!isSingleRoomUnit(unit)) return false;
-        } else if (unit.category !== selectedCategory) {
+        } else if (
+          normalizeCategoryLabel(unit.category) !== selectedCategory
+        ) {
           return false;
         }
       }
@@ -1022,7 +1109,7 @@ export default function HomePage() {
           unit.location.toLowerCase().includes(q) ||
           unit.unitCode.toLowerCase().includes(q) ||
           (unit.apartmentName ?? '').toLowerCase().includes(q) ||
-          unit.category.toLowerCase().includes(q) ||
+          normalizeCategoryLabel(unit.category).toLowerCase().includes(q) ||
           unit.amenities.some((a) => a.toLowerCase().includes(q));
         if (!matches) return false;
       }
@@ -1210,10 +1297,10 @@ export default function HomePage() {
               Abmato Vacation Home Across Nigeria.
             </h1>
             <p className="text-stone-200 text-base sm:text-lg max-w-2xl leading-relaxed">
-              Hospitality across {branchSummaryText} with rooms &amp; apartments,
-              live Menu Chart ordering with Kitchen &amp; Frontdesk alerts,
-              online guest check-in, and instant online payment in NGN, USD,
-              EUR, or GBP.
+              Hospitality across {branchSummaryText} with rooms &amp; 2-bed
+              apartments, live Menu Chart ordering with Kitchen &amp; Frontdesk
+              alerts, online guest check-in, and instant online payment in NGN,
+              USD, EUR, or GBP.
             </p>
             <div className="flex flex-wrap items-center gap-4 pt-2">
               <a
@@ -1387,6 +1474,11 @@ export default function HomePage() {
                 <p className="font-serif text-lg font-bold mt-1">
                   {loc.cityLabel}
                 </p>
+                {loc.address && (
+                  <p className="text-xs opacity-85 mt-1 leading-snug">
+                    {loc.address}
+                  </p>
+                )}
                 <p className="text-xs text-[#dfa974] mt-1">
                   {loc.website || 'www.abmatos.com'}
                 </p>
@@ -1408,8 +1500,29 @@ export default function HomePage() {
                 : branchSummaryText}
             </p>
             <h2 className="font-serif text-3xl sm:text-4xl font-bold text-stone-900 mt-1">
-              Rooms &amp; Vacation Apartments
+              Rooms &amp; 2-Bed Apartments
             </h2>
+            {selectedLocation === 'Abuja' && (
+              <div className="mt-3 bg-white border border-stone-200 rounded-xl p-4 space-y-2.5 text-sm text-stone-700 max-w-4xl">
+                <p className="font-semibold text-stone-900">
+                  Abmato Abuja (Kuje) — 2-Bed Apartments (Lagos, Port Harcourt,
+                  Gombe &amp; Niger)
+                </p>
+                <p className="text-xs text-stone-600">
+                  <strong>Address:</strong> {ABUJA_FULL_ADDRESS}
+                </p>
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {ABUJA_PERFECT_FOR.map((item) => (
+                    <span
+                      key={item}
+                      className="text-xs bg-amber-50 border border-amber-200 text-stone-800 px-2.5 py-0.5 rounded-full"
+                    >
+                      Perfect for: {item}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-2">
@@ -1780,6 +1893,7 @@ export default function HomePage() {
               {branches.map((loc) => (
                 <li key={loc.id}>
                   <strong>{loc.name}:</strong> {loc.cityLabel}
+                  {loc.address ? ` — ${loc.address}` : ''}
                 </li>
               ))}
               <li>
