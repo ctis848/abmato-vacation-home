@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookingRecord,
   CurrencyCode,
@@ -97,7 +97,11 @@ function getSafePublicOrigin(): string {
         envOrigin.startsWith('http') ? envOrigin : `https://${envOrigin}`
       );
       const host = parsed.hostname.toLowerCase();
-      if (host !== '0.0.0.0' && host !== 'localhost' && host !== '127.0.0.1') {
+      if (
+        host !== '0.0.0.0' &&
+        host !== 'localhost' &&
+        host !== '127.0.0.1'
+      ) {
         return parsed.origin;
       }
     } catch {
@@ -115,6 +119,33 @@ function getSafePublicOrigin(): string {
   }
 
   return DEFAULT_PUBLIC_ORIGIN;
+}
+
+function clampDragOffset(
+  desired: ModalDragOffset,
+  dialogEl: HTMLElement | null,
+  currentOffset: ModalDragOffset
+): ModalDragOffset {
+  if (typeof window === 'undefined' || !dialogEl) return desired;
+  const rect = dialogEl.getBoundingClientRect();
+  const margin = 16;
+  const headerReserve = 76;
+
+  const minX = margin - (rect.left - currentOffset.x);
+  const maxX = window.innerWidth - margin - (rect.right - currentOffset.x);
+  const minY = margin - (rect.top - currentOffset.y);
+  const maxY = window.innerHeight - headerReserve - (rect.top - currentOffset.y);
+
+  return {
+    x:
+      minX <= maxX
+        ? Math.min(Math.max(desired.x, minX), maxX)
+        : desired.x,
+    y:
+      minY <= maxY
+        ? Math.min(Math.max(desired.y, minY), maxY)
+        : desired.y,
+  };
 }
 
 export default function BookingModal({
@@ -143,6 +174,7 @@ export default function BookingModal({
 
   const [dragOffset, setDragOffset] = useState<ModalDragOffset>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState<boolean>(false);
+  const dragOffsetRef = useRef<ModalDragOffset>({ x: 0, y: 0 });
   const dragStartRef = useRef<{
     pointerX: number;
     pointerY: number;
@@ -167,54 +199,56 @@ export default function BookingModal({
   );
 
   useEffect(() => {
-    if (!isDragging) return;
+    dragOffsetRef.current = dragOffset;
+  }, [dragOffset]);
+
+  useEffect(() => {
+    setDragOffset({ x: 0, y: 0 });
+    setModalSize(null);
+  }, [unit?.id]);
+
+  useEffect(() => {
+    if (!isDragging && !isResizing) return;
+
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.userSelect = 'none';
 
     const handleWindowPointerMove = (e: PointerEvent) => {
-      const start = dragStartRef.current;
-      if (!start) return;
-      setDragOffset({
-        x: start.originX + (e.clientX - start.pointerX),
-        y: start.originY + (e.clientY - start.pointerY),
-      });
+      if (isDragging && dragStartRef.current) {
+        const start = dragStartRef.current;
+        const desired = {
+          x: start.originX + (e.clientX - start.pointerX),
+          y: start.originY + (e.clientY - start.pointerY),
+        };
+        const clamped = clampDragOffset(
+          desired,
+          dialogRef.current,
+          dragOffsetRef.current
+        );
+        dragOffsetRef.current = clamped;
+        setDragOffset(clamped);
+      }
+
+      if (isResizing && resizeStartRef.current) {
+        const start = resizeStartRef.current;
+        const maxWidth = Math.max(320, window.innerWidth - 24);
+        const maxHeight = Math.max(360, window.innerHeight - 24);
+        const nextWidth = Math.min(
+          maxWidth,
+          Math.max(320, start.startWidth + (e.clientX - start.pointerX))
+        );
+        const nextHeight = Math.min(
+          maxHeight,
+          Math.max(360, start.startHeight + (e.clientY - start.pointerY))
+        );
+        setModalSize({ width: nextWidth, height: nextHeight });
+      }
     };
 
     const handleWindowPointerUp = () => {
       dragStartRef.current = null;
-      setIsDragging(false);
-    };
-
-    window.addEventListener('pointermove', handleWindowPointerMove);
-    window.addEventListener('pointerup', handleWindowPointerUp);
-    window.addEventListener('pointercancel', handleWindowPointerUp);
-
-    return () => {
-      window.removeEventListener('pointermove', handleWindowPointerMove);
-      window.removeEventListener('pointerup', handleWindowPointerUp);
-      window.removeEventListener('pointercancel', handleWindowPointerUp);
-    };
-  }, [isDragging]);
-
-  useEffect(() => {
-    if (!isResizing) return;
-
-    const handleWindowPointerMove = (e: PointerEvent) => {
-      const start = resizeStartRef.current;
-      if (!start) return;
-      const maxWidth = Math.max(320, window.innerWidth - 24);
-      const maxHeight = Math.max(360, window.innerHeight - 24);
-      const nextWidth = Math.min(
-        maxWidth,
-        Math.max(320, start.startWidth + (e.clientX - start.pointerX))
-      );
-      const nextHeight = Math.min(
-        maxHeight,
-        Math.max(360, start.startHeight + (e.clientY - start.pointerY))
-      );
-      setModalSize({ width: nextWidth, height: nextHeight });
-    };
-
-    const handleWindowPointerUp = () => {
       resizeStartRef.current = null;
+      setIsDragging(false);
       setIsResizing(false);
     };
 
@@ -223,15 +257,18 @@ export default function BookingModal({
     window.addEventListener('pointercancel', handleWindowPointerUp);
 
     return () => {
+      document.body.style.userSelect = prevUserSelect;
       window.removeEventListener('pointermove', handleWindowPointerMove);
       window.removeEventListener('pointerup', handleWindowPointerUp);
       window.removeEventListener('pointercancel', handleWindowPointerUp);
     };
-  }, [isResizing]);
+  }, [isDragging, isResizing]);
 
-  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleDragPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if ((e.target as HTMLElement).closest('button')) return;
     e.stopPropagation();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
     setIsDragging(true);
     dragStartRef.current = {
       pointerX: e.clientX,
@@ -241,9 +278,15 @@ export default function BookingModal({
     };
   };
 
+  const resetPosition = useCallback(() => {
+    dragOffsetRef.current = { x: 0, y: 0 };
+    setDragOffset({ x: 0, y: 0 });
+  }, []);
+
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     e.stopPropagation();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
     const rect = dialogRef.current?.getBoundingClientRect();
     setIsResizing(true);
     resizeStartRef.current = {
@@ -445,8 +488,10 @@ export default function BookingModal({
     }
   };
 
+  const isMoved = dragOffset.x !== 0 || dragOffset.y !== 0;
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-hidden">
       <div
         ref={dialogRef}
         style={{
@@ -458,39 +503,80 @@ export default function BookingModal({
                 maxWidth: 'calc(100vw - 1rem)',
                 maxHeight: 'calc(100vh - 1rem)',
               }
-            : {}),
+            : { maxHeight: 'calc(100vh - 1.5rem)' }),
         }}
-        className="relative bg-white rounded-xl max-w-4xl w-full shadow-2xl border border-stone-200 overflow-y-auto flex flex-col my-4 sm:my-8"
+        className="relative bg-white rounded-xl max-w-4xl w-full shadow-2xl border border-stone-200 overflow-hidden flex flex-col will-change-transform"
       >
+        {/* Left side drag handle (desktop & mobile) */}
         <div
-          onPointerDown={handleHeaderPointerDown}
-          title="Drag header to move booking popup"
-          className={`bg-[#19191a] text-white px-6 py-4 flex items-center justify-between select-none touch-none shrink-0 sticky top-0 z-10 ${
+          onPointerDown={handleDragPointerDown}
+          onDoubleClick={resetPosition}
+          title="Drag left side to move • Double-click to center"
+          aria-label="Drag modal from left side"
+          className={`absolute left-0 top-16 bottom-8 w-3 sm:w-3.5 z-20 select-none touch-none transition-colors ${
+            isDragging
+              ? 'cursor-grabbing bg-[#dfa974]/25'
+              : 'cursor-grab hover:bg-[#dfa974]/15'
+          }`}
+        />
+
+        {/* Right side drag handle (desktop & mobile) */}
+        <div
+          onPointerDown={handleDragPointerDown}
+          onDoubleClick={resetPosition}
+          title="Drag right side to move • Double-click to center"
+          aria-label="Drag modal from right side"
+          className={`absolute right-0 top-16 bottom-8 w-3 sm:w-3.5 z-20 select-none touch-none transition-colors ${
+            isDragging
+              ? 'cursor-grabbing bg-[#dfa974]/25'
+              : 'cursor-grab hover:bg-[#dfa974]/15'
+          }`}
+        />
+
+        {/* Top header drag handle */}
+        <div
+          onPointerDown={handleDragPointerDown}
+          onDoubleClick={resetPosition}
+          title="Drag header or sides to move • Double-click to center"
+          className={`bg-[#19191a] text-white px-6 py-4 flex items-center justify-between gap-4 select-none touch-none shrink-0 z-10 ${
             isDragging ? 'cursor-grabbing' : 'cursor-grab'
           }`}
         >
           <div>
             <span className="text-[11px] uppercase tracking-[0.2em] text-[#dfa974] font-semibold">
               Abmato Vacation Home &bull; {unit.unitCode}
-              {branchPhone ? ` • Desk: ${branchPhone}` : ''} &bull; Drag to Move
+              {branchPhone ? ` • Desk: ${branchPhone}` : ''} &bull; Drag Header
+              or Sides
             </span>
             <h2 className="font-serif text-xl sm:text-2xl font-bold">
               {unit.name}
             </h2>
           </div>
-          <button
-            type="button"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={onClose}
-            className="text-stone-300 hover:text-white text-2xl leading-none px-2 cursor-pointer"
-            aria-label="Close booking modal"
-          >
-            &times;
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {isMoved && (
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={resetPosition}
+                className="text-[11px] uppercase tracking-wider text-stone-300 hover:text-[#dfa974] border border-white/20 px-2.5 py-1 rounded cursor-pointer"
+              >
+                Center
+              </button>
+            )}
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={onClose}
+              className="text-stone-300 hover:text-white text-2xl leading-none px-2 cursor-pointer"
+              aria-label="Close booking modal"
+            >
+              &times;
+            </button>
+          </div>
         </div>
 
         {confirmedRecord ? (
-          <div className="p-6 sm:p-8 space-y-6 flex-1">
+          <div className="p-6 sm:p-8 space-y-6 flex-1 overflow-y-auto">
             <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-5">
               <p className="text-xs uppercase tracking-wider font-bold text-emerald-700">
                 Reservation &amp; Payment Confirmed
@@ -515,7 +601,7 @@ export default function BookingModal({
         ) : (
           <form
             onSubmit={handleConfirmAndPay}
-            className="p-6 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 flex-1"
+            className="p-6 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 flex-1 overflow-y-auto"
           >
             <div className="lg:col-span-7 space-y-6">
               <p className="text-sm text-stone-600 leading-relaxed">
@@ -817,9 +903,7 @@ export default function BookingModal({
           onPointerDown={handleResizePointerDown}
           title="Drag corner to resize popup"
           aria-label="Resize booking modal"
-          className={`self-end sticky bottom-0 w-7 h-7 flex items-center justify-center bg-stone-200/90 hover:bg-[#dfa974] text-stone-700 hover:text-white rounded-tl-lg select-none touch-none ${
-            isResizing ? 'cursor-nwse-resize' : 'cursor-nwse-resize'
-          }`}
+          className="self-end shrink-0 w-7 h-7 flex items-center justify-center bg-stone-200/90 hover:bg-[#dfa974] text-stone-700 hover:text-white rounded-tl-lg select-none touch-none cursor-nwse-resize z-30"
         >
           &#8690;
         </div>

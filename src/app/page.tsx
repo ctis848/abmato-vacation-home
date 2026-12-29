@@ -34,11 +34,35 @@ interface BranchOption {
   name: string;
   cityLabel: string;
   address?: string;
+  emails: string[];
   website?: string;
 }
 
+const LAGOS_FULL_ADDRESS =
+  '17, Imamshidul Azazi Street, Paseo Estate, Adura Bus-Stop, Lagos, Nigeria.';
+
 const ABUJA_FULL_ADDRESS =
   'Plot A295, LLala Comfort Crescent, Kuchako Layout, Cadastral Zone L15, along Pegi Road, Kuje Area Council, Abuja.';
+
+const BRANCH_CONTACTS: Record<
+  string,
+  { address?: string; emails: string[] }
+> = {
+  Lagos: {
+    address: LAGOS_FULL_ADDRESS,
+    emails: [
+      'abmatovacationhomelagos@gmail.com',
+      'abmatolorde1@yahoo.com',
+    ],
+  },
+  Abuja: {
+    address: ABUJA_FULL_ADDRESS,
+    emails: ['abmatovacationhomeabuja@gmail.com'],
+  },
+  Ogbomoso: {
+    emails: ['abmatovacationhomeogbomoso@gmail.com'],
+  },
+};
 
 const ABUJA_AMENITIES = [
   'Quiet Home away from Home',
@@ -184,7 +208,7 @@ function normalizeCatalogUnit(
   unit: CatalogUnitWithOccupancy
 ): CatalogUnitWithOccupancy {
   let nextName = (unit.name ?? '').replace(/\bMinna\b/gi, 'Niger');
-  let nextApartmentName = (unit.apartmentName ?? '').replace(
+  const nextApartmentName = (unit.apartmentName ?? '').replace(
     /\bMinna\b/gi,
     'Niger'
   );
@@ -393,14 +417,18 @@ function bookingStatusBadgeClass(status: string): string {
 export default function HomePage() {
   const [currency, setCurrency] = useState<CurrencyCode>('NGN');
   const [branches, setBranches] = useState<BranchOption[]>(
-    ABMATO_LOCATIONS.map((loc) => ({
-      id: loc.id,
-      code: loc.id.slice(0, 3).toUpperCase(),
-      name: loc.name,
-      cityLabel: loc.cityLabel,
-      address: loc.name === 'Abuja' ? ABUJA_FULL_ADDRESS : undefined,
-      website: loc.website,
-    }))
+    ABMATO_LOCATIONS.map((loc) => {
+      const contact = BRANCH_CONTACTS[loc.name];
+      return {
+        id: loc.id,
+        code: loc.id.slice(0, 3).toUpperCase(),
+        name: loc.name,
+        cityLabel: loc.cityLabel,
+        address: contact?.address,
+        emails: contact?.emails ?? [],
+        website: loc.website,
+      };
+    })
   );
   const [catalog, setCatalog] = useState<CatalogUnitWithOccupancy[]>(() =>
     ABMATO_PROPERTIES.map(normalizeCatalogUnit)
@@ -547,15 +575,14 @@ export default function HomePage() {
                 const staticMeta = ABMATO_LOCATIONS.find(
                   (loc) => loc.id.toLowerCase() === name.toLowerCase()
                 );
+                const contact = BRANCH_CONTACTS[name];
                 return {
                   id: String(b.id ?? name),
                   code: String(b.code ?? name.slice(0, 3).toUpperCase()),
                   name,
                   cityLabel: String(b.cityLabel ?? staticMeta?.cityLabel ?? name),
-                  address:
-                    name.toLowerCase() === 'abuja'
-                      ? ABUJA_FULL_ADDRESS
-                      : undefined,
+                  address: contact?.address,
+                  emails: contact?.emails ?? [],
                   website: staticMeta?.website ?? 'www.abmatos.com',
                 };
               }
@@ -1479,6 +1506,11 @@ export default function HomePage() {
                     {loc.address}
                   </p>
                 )}
+                {loc.emails.length > 0 && (
+                  <p className="text-xs opacity-85 mt-1 break-all">
+                    {loc.emails.join(' • ')}
+                  </p>
+                )}
                 <p className="text-xs text-[#dfa974] mt-1">
                   {loc.website || 'www.abmatos.com'}
                 </p>
@@ -1889,11 +1921,18 @@ export default function HomePage() {
             <h4 className="text-xs uppercase tracking-widest text-[#dfa974] font-bold mb-3">
               Locations &amp; Contacts
             </h4>
-            <ul className="space-y-2 text-sm text-stone-300">
+            <ul className="space-y-2.5 text-sm text-stone-300">
               {branches.map((loc) => (
-                <li key={loc.id}>
-                  <strong>{loc.name}:</strong> {loc.cityLabel}
-                  {loc.address ? ` — ${loc.address}` : ''}
+                <li key={loc.id} className="space-y-0.5">
+                  <div>
+                    <strong>{loc.name}:</strong> {loc.cityLabel}
+                    {loc.address ? ` — ${loc.address}` : ''}
+                  </div>
+                  {loc.emails.length > 0 && (
+                    <div className="text-xs text-stone-400 break-all">
+                      <strong>Email:</strong> {loc.emails.join(', ')}
+                    </div>
+                  )}
                 </li>
               ))}
               <li>
